@@ -33,12 +33,17 @@ def read_settings(path):
 def load_config(path=CONFIG_FILE, state_path=None):
     # ros_setup: ROS setup.bash for the local Foxglove bridge ("" = find
     # it automatically in /opt/ros, see local_bridge.py).
+    # ros_workspaces: extra ROS workspaces the local Foxglove bridge always
+    # sources (e.g. the one with px4_msgs), see local_bridge.py.
     settings = dict(user="rock", ip="", dry_run=True, demo_user="demo", demo_password="demo",
-                    ros_setup="")
+                    ros_setup="", ros_workspaces=[])
     stored = read_settings(path)
     for key, default in settings.items():
         if isinstance(stored.get(key), type(default)):
             settings[key] = stored[key]
+    # Keep only real text entries in the workspace list.
+    settings["ros_workspaces"] = [w for w in settings["ros_workspaces"]
+                                  if isinstance(w, str) and w.strip()]
     endpoint = read_settings(state_path or endpoint_file())
     if all(isinstance(endpoint.get(k), str) and endpoint[k].strip() for k in ("user", "ip")):
         settings.update(user=endpoint["user"], ip=endpoint["ip"])

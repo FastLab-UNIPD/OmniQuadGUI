@@ -4,14 +4,15 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from local_bridge import (LocalBridge, build_launch_argv, is_same_program,  # noqa: E402
-                          port_listeners, port_of)
+from local_bridge import (LocalBridge, build_launch_argv, find_workspace_setups,  # noqa: E402
+                          is_same_program, port_listeners, port_of)
 from gi.repository import GLib  # noqa: E402
 
 
@@ -46,6 +47,52 @@ class LocalBridgeTests(unittest.TestCase):
         self.assertEqual(argv[2], "command -v ros2 >/dev/null 2>&1 || source "
                                   "/opt/ros/jazzy/setup.bash; exec ros2 launch pkg file.xml")
         self.assertEqual(build_launch_argv("prog", "")[2], "exec prog")
+
+    def test_workspaces_are_always_sourced_after_the_base_setup(self):
+        argv = build_launch_argv("prog", "/opt/ros/humble/setup.bash",
+                                 ["/ws a/install/setup.bash", "/ws2/install/setup.bash"])
+        self.assertEqual(argv[2], "command -v ros2 >/dev/null 2>&1 || source "
+                                  "/opt/ros/humble/setup.bash; "
+                                  "source '/ws a/install/setup.bash'; "
+                                  "source /ws2/install/setup.bash; exec prog")
+
+    def test_workspace_paths_are_found_and_missing_ones_skipped(self):
+        with tempfile.TemporaryDirectory() as home:
+            workspace = os.path.join(home, "ws")
+            os.makedirs(os.path.join(workspace, "install"))
+            setup = os.path.join(workspace, "install", "setup.bash")
+            open(setup, "w").close()
+            app_dir = os.path.join(home, "app")
+            os.makedirs(app_dir)
+            # folder, install folder, the file itself, a relative path, a missing one
+            found, missing = find_workspace_setups(
+                [workspace, os.path.join(workspace, "install"), setup, "../ws", "../nope"],
+                app_dir)
+        self.assertEqual(found, [setup] * 4)
+        self.assertEqual(missing, ["../nope"])
+
+    def test_bridge_sources_workspace_and_logs_skipped_ones(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            setup = os.path.join(workspace, "setup.bash")
+            with open(setup, "w") as handle:
+                handle.write("export OMNIQUAD_TEST_WS=sourced\n")
+            bridge = LocalBridge("test_bridge", "sh -c 'echo ws=$OMNIQUAD_TEST_WS; sleep 30'",
+                                 workspaces=[workspace, "/no/such/ws"])
+            bridge.ros_setup = ""
+            self.addCleanup(bridge.stop, True)
+            bridge.start()
+            self.assertTrue(wait_until(lambda: "ws=sourced" in bridge.recent_lines))
+        self.assertIn("Using ROS workspace: " + setup, bridge.recent_lines)
+        self.assertIn("ROS workspace not found, skipped: /no/such/ws", bridge.recent_lines)
+
+    def test_missing_message_package_is_explained_once_per_package(self):
+        bridge = LocalBridge("test_bridge", "true")
+        line = ("[foxglove_bridge]: Failed to load schemaDefinition for topic \"/fmu/x\" "
+                "(px4_msgs/msg/X): package 'px4_msgs' not found, searching: [/opt/ros/humble]")
+        self.assertIn("ros_workspaces", bridge.hint_for(line))
+        self.assertEqual(bridge.hint_for(line), "")
+        self.assertIn("livox_ros_driver2",
+                      bridge.hint_for(line.replace("px4_msgs", "livox_ros_driver2")))
 
     def test_output_state_and_clean_stop_of_the_whole_group(self):
         bridge = self.make_bridge("sh -c 'echo hello; sleep 30'")

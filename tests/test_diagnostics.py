@@ -24,6 +24,17 @@ class DiagnosticTests(unittest.TestCase):
         self.assertIs(load_config(path, empty)["dry_run"], False)
         self.assertEqual(load_config(path, empty)["user"], "operator")
 
+    def test_ros_workspaces_default_empty_and_keep_only_text(self):
+        path = Mock(spec=Path)
+        empty = Mock(spec=Path)
+        empty.read_text.return_value = "{}"
+        path.read_text.return_value = "{}"
+        self.assertEqual(load_config(path, empty)["ros_workspaces"], [])
+        path.read_text.return_value = '{"ros_workspaces": "~/ws"}'
+        self.assertEqual(load_config(path, empty)["ros_workspaces"], [])
+        path.read_text.return_value = '{"ros_workspaces": ["~/ws", 3, " ", "../px4_ws"]}'
+        self.assertEqual(load_config(path, empty)["ros_workspaces"], ["~/ws", "../px4_ws"])
+
     def temporary_file(self):
         fd, name = tempfile.mkstemp()
         os.close(fd)
