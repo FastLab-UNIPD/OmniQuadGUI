@@ -10,7 +10,8 @@ import threading
 import time
 
 from diagnostics import (CONTAINER_LIST, CommandConfigError, export_csv, load_commands, load_config,
-                         save_endpoint, topic_list_command, topic_names)
+                         load_foxglove_state, save_endpoint, save_foxglove_state, topic_list_command,
+                         topic_names)
 
 
 # ---- GTK and VTE imports ---------------------------------------------------
@@ -22,7 +23,7 @@ gi.require_version("Vte", "2.91")     # the VTE version Ubuntu ships for GTK 3
 from gi.repository import Gtk, GLib, Vte, Pango, Gdk, GdkPixbuf
 
 # The Foxglove bridge that runs on THIS computer (not on the drone).
-from local_bridge import LocalBridge
+from local_bridge import LocalBridge, build_launch_argv
 
 # Colours, icons, button styles and the rotor loading animation.
 from ui_theme import (GREEN_COLOR, RED_COLOR, BridgeStatus, ConnectionStatus, RotorSpinner, apply_theme,
@@ -72,8 +73,11 @@ def create_local_bridge(commands, config):
     local = commands.get("local_bridge")
     if not local:
         return None
+    # The saved topic whitelist is passed in, so a bridge started at
+    # program start is already filtered (empty list = all topics).
     return LocalBridge(local["name"], local["command"], config.get("ros_setup", ""),
-                       local.get("address", ""), config.get("ros_workspaces", []))
+                       local.get("address", ""), config.get("ros_workspaces", []),
+                       topic_whitelist=load_foxglove_state()["whitelist"])
 
 
 class WidgetGroup:
@@ -811,6 +815,8 @@ class OmniQuadApp:
         """
         self.shutdown_confirm_box.hide()
         self.topics_spinner.hide()
+        if self.whitelist_spinner is not None:
+            self.whitelist_spinner.hide()
 
     def feed_demo_banner(self):
         """In demo mode the terminal shows a banner instead of ssh.
@@ -1052,11 +1058,12 @@ class OmniQuadApp:
     # The right-hand button panel
     # ------------------------------------------------------------------
     def build_right_panel(self):
-        """Create the right-hand area.
+        """Create the right-hand area: three tabs (pages).
 
+            [ Drone | Foxglove | MAVLink ]        <- the tab buttons
             +-----------------------+
-            | DRONE HOST            |      (free for now)
-            | [● bridge status  ⟳] |
+            | DRONE HOST            |      Drone page (shown below)
+            | [bridge status    ⟳] |
             | [Start/Stop bridge]   |
             +-----------------------+--------------------------+
             | CONTAINER SHELL       | ROS TOPICS               |
@@ -1065,6 +1072,8 @@ class OmniQuadApp:
             | [Shutdown]            |                          |
             +-----------------------+--------------------------+
 
+        The Foxglove page holds the local Foxglove bridge and its topic
+        whitelist, the MAVLink page is for the MAVLink settings.
         Each block is a rounded "card" (see make_card in ui_theme.py);
         every button shows an icon and its text.
         """
@@ -1075,16 +1084,16 @@ class OmniQuadApp:
         # The big "Stop current command" button: bottom of the shell
         # column; create it first so the builders can see it.
         self.stop_command_button = self.make_stop_command_button()
+        # Only filled when there is a Foxglove bridge (see build_whitelist_panel).
+        self.whitelist_spinner = None
 
-        # Top row: the small Drone host card, then the local Foxglove
-        # bridge card; the rest of the row is left EMPTY for now.
+        # ---- Page 1: Drone ------------------------------------------------
+        # Top row: the small Drone host card; the rest of the row is free.
+        drone_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         host_card = self.build_host_panel()
         top.pack_start(host_card, False, False, 0)
-        local_card = self.build_local_bridge_panel()
-        if local_card is not None:
-            top.pack_start(local_card, False, False, 0)
-        outer.pack_start(top, False, False, 0)
+        drone_page.pack_start(top, False, False, 0)
 
         bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         # The shell column keeps its natural width; the topics card gets
@@ -1092,21 +1101,33 @@ class OmniQuadApp:
         shell_panel = self.build_shell_panel()
         bottom.pack_start(shell_panel, False, False, 0)
         bottom.pack_start(self.build_topics_panel(), True, True, 0)
-        outer.pack_start(bottom, True, True, 0)
+        drone_page.pack_start(bottom, True, True, 0)
 
         # The host card is exactly as wide as the shell column under it,
         # so the two line up.
-        # (The Foxglove card gets the same width, so the top row is tidy.)
         self.left_column_width = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
         self.left_column_width.add_widget(host_card)
         self.left_column_width.add_widget(shell_panel)
-        if local_card is not None:
-            self.left_column_width.add_widget(local_card)
 
         # Everything that talks to the DRONE is switched on/off together
-        # (set_drone_buttons_enabled).  The local Foxglove card is not in
-        # this group: it must keep working even without a connection.
+        # (set_drone_buttons_enabled).  Only the Drone page is in this
+        # group: the Foxglove page must keep working without a connection.
         self.controls = WidgetGroup(host_card, bottom)
+
+        # ---- the pages and the tab buttons on top -------------------------
+        # homogeneous=True: every page asks for the size of the biggest
+        # one, so the window does not jump when you switch tabs.
+        self.right_stack = Gtk.Stack()
+        self.right_stack.set_hhomogeneous(True)
+        self.right_stack.set_vhomogeneous(True)
+        self.right_stack.add_titled(drone_page, "drone", "Drone")
+        self.right_stack.add_titled(self.build_foxglove_page(), "foxglove", "Foxglove")
+        self.right_stack.add_titled(self.build_mavlink_page(), "mavlink", "MAVLink")
+        self.right_switcher = Gtk.StackSwitcher()
+        self.right_switcher.set_stack(self.right_stack)
+        self.right_switcher.set_halign(Gtk.Align.START)
+        outer.pack_start(self.right_switcher, False, False, 0)
+        outer.pack_start(self.right_stack, True, True, 0)
 
         # The ROS buttons start DISABLED: they only work inside the
         # container shell.  "Enter" additionally needs the container to
@@ -1114,6 +1135,43 @@ class OmniQuadApp:
         # until that first check has succeeded it stays disabled, too.
         self.update_shell_button_state()
         return outer
+
+    def build_foxglove_page(self):
+        """The Foxglove tab: the bridge card, and next to it the whitelist."""
+        page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        local_card = self.build_local_bridge_panel()
+        if local_card is None:
+            # commands.json has no "local_bridge" section.
+            label = Gtk.Label(label="No Foxglove bridge configured in commands.json")
+            label.get_style_context().add_class("oq-dim")
+            label.set_xalign(0.0)
+            label.set_valign(Gtk.Align.START)
+            page.pack_start(label, True, True, 0)
+            return page
+        # Same width as the Drone host card (290), so the tabs look alike.
+        local_card.set_size_request(290, -1)
+        local_card.set_valign(Gtk.Align.START)
+        page.pack_start(local_card, False, False, 0)
+        page.pack_start(self.build_whitelist_panel(), True, True, 0)
+        return page
+
+    def build_mavlink_page(self):
+        """The MAVLink tab (for now: one placeholder card)."""
+        page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        card = self.build_mavlink_panel()
+        card.set_valign(Gtk.Align.START)
+        page.pack_start(card, True, True, 0)
+        return page
+
+    def build_mavlink_panel(self):
+        """The MAVLINK card (placeholder, filled in later)."""
+        card, body = make_card("MAVLink", icon="pulse")
+        label = Gtk.Label(label="Coming next: change the IP the drone sends MAVLink to.")
+        label.set_xalign(0.0)
+        label.set_line_wrap(True)
+        label.get_style_context().add_class("oq-dim")
+        body.pack_start(label, False, False, 0)
+        return card
 
     # ------------------------------------------------------------------
     # Local Foxglove bridge (runs on THIS computer, not on the drone)
@@ -1225,6 +1283,232 @@ class OmniQuadApp:
         self.stop_local_button.set_sensitive(False)
         self.local_bridge_status.set_checking(True)
         self.local_bridge.stop()
+
+    # ------------------------------------------------------------------
+    # Foxglove topic whitelist (which topics the bridge may send)
+    # ------------------------------------------------------------------
+    def build_whitelist_panel(self):
+        """The TOPIC WHITELIST card (Foxglove tab, right of the bridge card).
+
+            TOPIC WHITELIST                         (rotor)
+            Only checked topics are sent to Foxglove. ...
+            Last fetched: 01 Dec 2026 10:15
+            [ filter ]
+            [x] /Odometry
+            [ ] /tf
+            [ Refresh topics ]
+            [ Select all ] [ Clear ]
+            [ Apply & restart bridge ]
+
+        * "Applied" = what the running bridge uses (bridge.topic_whitelist).
+        * The check boxes are the user's wish; nothing happens until
+          "Apply & restart bridge" is clicked.
+        * Only Refresh and Apply write the saved file, never a single click.
+        """
+        # What was saved last time: the topics we know, and when we fetched.
+        state = load_foxglove_state()
+        self.known_topics = list(state["known_topics"])
+        self.fetched_text = state["fetched"]
+        self.whitelist_request = None     # the running refresh (stale-result check)
+        self.topic_checks = {}            # topic name -> its check box
+        self.row_topics = {}              # list row -> topic name
+
+        self.whitelist_spinner = RotorSpinner()
+        card, body = make_card("Topic whitelist", icon="list", extra=self.whitelist_spinner)
+        card.set_size_request(380, -1)
+
+        explanation = Gtk.Label(
+            label="Only checked topics are sent to Foxglove. Nothing checked = all topics.")
+        explanation.set_xalign(0.0)
+        explanation.set_line_wrap(True)
+        explanation.set_max_width_chars(44)
+        explanation.get_style_context().add_class("oq-dim")
+        body.pack_start(explanation, False, False, 0)
+        self.fetched_label = Gtk.Label()
+        self.fetched_label.set_xalign(0.0)
+        self.fetched_label.get_style_context().add_class("oq-dim")
+        body.pack_start(self.fetched_label, False, False, 0)
+
+        self.whitelist_filter = Gtk.SearchEntry()
+        self.whitelist_filter.set_placeholder_text("Filter topics by name")
+        self.whitelist_filter.connect("changed", lambda entry: self.whitelist_listbox.invalidate_filter())
+        body.pack_start(self.whitelist_filter, False, False, 0)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scrolled.get_style_context().add_class("oq-well")
+        scrolled.set_size_request(-1, 160)
+        self.whitelist_listbox = Gtk.ListBox()
+        self.whitelist_listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.whitelist_listbox.set_filter_func(self.whitelist_matches_filter)
+        scrolled.add(self.whitelist_listbox)
+        body.pack_start(scrolled, True, True, 0)
+
+        self.refresh_topics_button = make_button("Refresh topics", icon="reconnect")
+        self.refresh_topics_button.connect("clicked", self.on_refresh_whitelist_topics)
+        body.pack_start(self.refresh_topics_button, False, False, 0)
+
+        # Select all / Clear side by side.
+        row = Gtk.Box(spacing=6)
+        select_button = make_button("Select all", icon="list", centered=True)
+        select_button.connect("clicked", self.on_whitelist_select_all)
+        clear_button = make_button("Clear", icon="close", centered=True)
+        clear_button.connect("clicked", self.on_whitelist_clear)
+        row.pack_start(select_button, True, True, 0)
+        row.pack_start(clear_button, True, True, 0)
+        body.pack_start(row, False, False, 0)
+
+        self.apply_whitelist_button = make_button(
+            "Apply & restart bridge", icon="play", style="primary")
+        self.apply_whitelist_button.connect("clicked", self.on_apply_whitelist)
+        body.pack_start(self.apply_whitelist_button, False, False, 0)
+
+        self.show_fetched_text()
+        self.fill_whitelist(self.local_bridge.topic_whitelist)
+        return card
+
+    def show_fetched_text(self):
+        """Update the "Last fetched: ..." line."""
+        self.fetched_label.set_text("Last fetched: " + (self.fetched_text or "never"))
+
+    def fill_whitelist(self, checked):
+        """Rebuild the list: one check box per topic; `checked` start ticked.
+
+        The rows are the known topics, plus ticked topics and topics from
+        the SAVED whitelist that the last fetch did not see (marked, so
+        they are not lost).
+        """
+        checked = set(checked)
+        for child in self.whitelist_listbox.get_children():
+            self.whitelist_listbox.remove(child)
+        self.topic_checks = {}
+        self.row_topics = {}
+        topics = list(self.known_topics)
+        for topic in list(self.local_bridge.topic_whitelist) + sorted(checked):
+            if topic not in topics:
+                topics.append(topic)
+        for topic in topics:
+            text = topic
+            if topic not in self.known_topics:
+                text += " (not seen in last fetch)"
+            check = Gtk.CheckButton(label=text)
+            check.set_active(topic in checked)      # before connecting "toggled"
+            check.connect("toggled", self.on_whitelist_toggled)
+            row = Gtk.ListBoxRow()
+            row.add(check)
+            self.whitelist_listbox.add(row)
+            row.show_all()
+            self.topic_checks[topic] = check
+            self.row_topics[row] = topic
+        self.update_apply_button()
+
+    def checked_topics(self):
+        """The topics that are ticked right now (in list order)."""
+        return [topic for topic, check in self.topic_checks.items() if check.get_active()]
+
+    def whitelist_matches_filter(self, row):
+        """Same matching as the ROS topics card: part of the name, any case."""
+        topic = self.row_topics.get(row, "")
+        return self.whitelist_filter.get_text().casefold() in topic.casefold()
+
+    def update_apply_button(self):
+        """Apply is only useful when the ticks differ from what is applied."""
+        changed = set(self.checked_topics()) != set(self.local_bridge.topic_whitelist)
+        self.apply_whitelist_button.set_sensitive(changed)
+
+    def on_whitelist_toggled(self, check):
+        self.update_apply_button()
+
+    def on_whitelist_select_all(self, button):
+        """Tick every topic that the filter currently shows."""
+        for row, topic in self.row_topics.items():
+            if self.whitelist_matches_filter(row):
+                self.topic_checks[topic].set_active(True)
+
+    def on_whitelist_clear(self, button):
+        """Untick every topic (nothing ticked = all topics are sent)."""
+        for check in self.topic_checks.values():
+            check.set_active(False)
+
+    def save_whitelist_state(self, whitelist):
+        """Write the topics + whitelist to the state file (log if it fails)."""
+        try:
+            save_foxglove_state(self.known_topics, self.fetched_text, whitelist)
+        except OSError as error:
+            self.append_log("Could not save the topic whitelist: " + str(error))
+
+    def on_apply_whitelist(self, button):
+        """Use the ticked topics: save them, restart the Foxglove bridge."""
+        checked = self.checked_topics()
+        self.save_whitelist_state(checked)
+        self.local_bridge.set_topic_whitelist(checked)
+        self.fill_whitelist(checked)        # drops unticked "not seen" topics
+        if checked:
+            count = len(checked)
+            self.append_log("Foxglove bridge restarting with " + str(count)
+                            + (" whitelisted topic" if count == 1 else " whitelisted topics"))
+        else:
+            self.append_log("Foxglove bridge restarting with all topics")
+        self.local_bridge.restart()
+
+    # ---- fetching the topic list from ROS on this computer ----
+    def run_local_topic_list(self, bridge):
+        """BACKGROUND THREAD: run `ros2 topic list` here.  -> (success, output)
+
+        It uses the same ROS setup as the bridge itself.  In demo mode
+        a made-up list is returned instead (no ROS needed).
+        """
+        if self.demo_mode:
+            return True, "/Odometry\n/livox/imu\n/livox/lidar\n/tf\n/cmd_vel\n"
+        argv = build_launch_argv("ros2 topic list", bridge.ros_setup, bridge.workspace_setups)
+        try:
+            result = subprocess.run(argv, capture_output=True, text=True, errors="replace",
+                                    timeout=20, stdin=subprocess.DEVNULL,
+                                    start_new_session=True)
+        except subprocess.TimeoutExpired:
+            return False, "ros2 topic list did not finish within 20 seconds."
+        except OSError as error:
+            return False, "Could not start ros2: " + str(error)
+        return result.returncode == 0, result.stdout + result.stderr
+
+    def on_refresh_whitelist_topics(self, button):
+        """Fetch the topic list in the background (the window stays usable)."""
+        if self.whitelist_request is not None:
+            return
+        request = object()          # a new token; older results are ignored
+        self.whitelist_request = request
+        self.refresh_topics_button.set_sensitive(False)
+        self.whitelist_spinner.show()
+        self.whitelist_spinner.start()
+        bridge = self.local_bridge
+
+        def work():
+            success, output = self.run_local_topic_list(bridge)
+            GLib.idle_add(self.on_whitelist_topics_fetched, request, success, output)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_whitelist_topics_fetched(self, request, success, output):
+        """MAIN THREAD: the topic list arrived (or failed)."""
+        if self.closed or self.whitelist_request is not request:
+            return False            # window closed, or a newer refresh runs
+        self.whitelist_request = None
+        self.whitelist_spinner.stop()
+        self.whitelist_spinner.hide()
+        self.refresh_topics_button.set_sensitive(True)
+        topics = topic_names(output) if success else []
+        if not topics:
+            self.append_log("No topics found. Is the drone on the same network, "
+                            "with the same ROS_DOMAIN_ID?")
+            return False            # keep the old list
+        # Keep what the user has ticked but not applied yet.
+        ticked = self.checked_topics()
+        self.known_topics = topics
+        self.fetched_text = time.strftime("%d %b %Y %H:%M")
+        self.save_whitelist_state(list(self.local_bridge.topic_whitelist))
+        self.show_fetched_text()
+        self.fill_whitelist(ticked)
+        self.append_log("Found " + str(len(topics)) + " topic(s) for the Foxglove whitelist.")
+        return False
 
     def make_stop_command_button(self):
         """Create the BIG 'Stop current command' button (sends Ctrl+C).

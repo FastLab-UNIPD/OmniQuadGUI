@@ -303,3 +303,169 @@ class GtkDemoTests(unittest.TestCase):
                 self.assertLessEqual(buffer.get_line_count(), 3)
                 self.assertLessEqual(buffer.get_char_count(), 30)
                 self.assertTrue(buffer.get_text(*buffer.get_bounds(), False).endswith("latest\n"))
+
+
+class FakeBridge:
+    """Stands in for LocalBridge: same API, never starts a program."""
+
+    def __init__(self, whitelist=()):
+        self.name = "fake_bridge"
+        self.ros_setup = ""
+        self.workspace_setups = []
+        self.topic_whitelist = list(whitelist)
+        self.recent_lines = []
+        self.on_output = None
+        self.on_state_changed = None
+        self.stopping = False
+        self.restarts = 0
+
+    def is_running(self):
+        return False
+
+    def start(self):
+        pass
+
+    def stop(self, wait=False):
+        pass
+
+    def set_topic_whitelist(self, topics):
+        self.topic_whitelist = list(topics)
+
+    def restart(self):
+        self.restarts += 1
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and os.getenv("DISPLAY"), "GTK display required")
+class GtkTabsAndWhitelistTests(unittest.TestCase):
+    def make_app(self, whitelist=(), known=("/Odometry", "/tf"), fetched="01 Jan 2026 10:00"):
+        """A demo window with a fake bridge and a temporary state folder."""
+        import tempfile
+        from diagnostics import save_foxglove_state
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        patcher = patch.dict(os.environ, {"XDG_STATE_HOME": folder.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        save_foxglove_state(list(known), fetched, list(whitelist))
+        from gtk_app import OmniQuadApp
+        self.bridge = FakeBridge(whitelist)
+        app = OmniQuadApp(demo=True, local_bridge=self.bridge)
+        self.addCleanup(GtkDemoTests.close_app, app)
+        return app
+
+    @staticmethod
+    def log(app):
+        return app.log_buffer.get_text(*app.log_buffer.get_bounds(), False)
+
+    @staticmethod
+    def labels(app):
+        return [check.get_label() for check in app.topic_checks.values()]
+
+    def test_three_pages_and_drone_controls_stay_disabled_without_connection(self):
+        app = self.make_app()
+        names = [app.right_stack.child_get_property(child, "name") for child in app.right_stack.get_children()]
+        self.assertEqual(names, ["drone", "foxglove", "mavlink"])
+        app.set_drone_buttons_enabled(False)
+        self.assertFalse(app.controls.get_sensitive())
+        # The Foxglove page is not part of the drone controls.
+        self.assertTrue(app.refresh_topics_button.get_sensitive())
+        self.assertTrue(app.start_local_button.get_sensitive())
+
+    def test_whitelist_card_shows_saved_topics_with_checks(self):
+        app = self.make_app(whitelist=["/tf", "/gone"])
+        self.assertEqual(app.fetched_label.get_text(), "Last fetched: 01 Jan 2026 10:00")
+        self.assertEqual(self.labels(app), ["/Odometry", "/tf", "/gone (not seen in last fetch)"])
+        self.assertEqual(app.checked_topics(), ["/tf", "/gone"])
+        self.assertFalse(app.apply_whitelist_button.get_sensitive())
+
+    def test_filter_select_all_and_clear(self):
+        app = self.make_app(known=("/livox/imu", "/livox/lidar", "/tf"))
+        app.whitelist_filter.set_text("LiVoX")
+        app.on_whitelist_select_all(None)
+        self.assertEqual(app.checked_topics(), ["/livox/imu", "/livox/lidar"])
+        self.assertTrue(app.apply_whitelist_button.get_sensitive())
+        app.on_whitelist_clear(None)
+        self.assertEqual(app.checked_topics(), [])
+        self.assertFalse(app.apply_whitelist_button.get_sensitive())
+
+    def test_apply_is_sensitive_only_when_the_checks_changed(self):
+        app = self.make_app(whitelist=["/tf"])
+        self.assertFalse(app.apply_whitelist_button.get_sensitive())
+        app.topic_checks["/Odometry"].set_active(True)
+        self.assertTrue(app.apply_whitelist_button.get_sensitive())
+        app.topic_checks["/Odometry"].set_active(False)
+        self.assertFalse(app.apply_whitelist_button.get_sensitive())
+
+    def test_apply_saves_updates_the_bridge_and_restarts_it(self):
+        from diagnostics import load_foxglove_state
+        app = self.make_app()
+        # Clicking a check box alone saves nothing.
+        app.topic_checks["/tf"].set_active(True)
+        self.assertEqual(load_foxglove_state()["whitelist"], [])
+        app.apply_whitelist_button.clicked()
+        self.assertEqual(self.bridge.topic_whitelist, ["/tf"])
+        self.assertEqual(self.bridge.restarts, 1)
+        self.assertEqual(load_foxglove_state()["whitelist"], ["/tf"])
+        self.assertIn("Foxglove bridge restarting with 1 whitelisted topic", self.log(app))
+        self.assertFalse(app.apply_whitelist_button.get_sensitive())
+        # Nothing checked: all topics.
+        app.on_whitelist_clear(None)
+        app.apply_whitelist_button.clicked()
+        self.assertEqual(self.bridge.topic_whitelist, [])
+        self.assertIn("Foxglove bridge restarting with all topics", self.log(app))
+
+    def wait_for(self, predicate):
+        from gtk_app import GLib
+        context = GLib.MainContext.default()
+        deadline = time.monotonic() + 3
+        while not predicate() and time.monotonic() < deadline:
+            context.iteration(False)
+            time.sleep(0.002)
+        self.assertTrue(predicate())
+
+    def test_refresh_success_keeps_unapplied_checks_and_saves(self):
+        from diagnostics import load_foxglove_state
+        app = self.make_app(whitelist=["/tf"])
+        app.topic_checks["/Odometry"].set_active(True)       # not applied yet
+        with patch.object(app, "run_local_topic_list",
+                          return_value=(True, "/Odometry\n/scan\n")) as runner:
+            app.refresh_topics_button.clicked()
+            self.assertFalse(app.refresh_topics_button.get_sensitive())
+            self.wait_for(lambda: app.whitelist_request is None)
+        runner.assert_called_once_with(self.bridge)
+        self.assertEqual(self.labels(app), ["/Odometry", "/scan", "/tf (not seen in last fetch)"])
+        self.assertEqual(app.checked_topics(), ["/Odometry", "/tf"])
+        self.assertTrue(app.apply_whitelist_button.get_sensitive())
+        self.assertTrue(app.refresh_topics_button.get_sensitive())
+        saved = load_foxglove_state()
+        self.assertEqual(saved["known_topics"], ["/Odometry", "/scan"])
+        self.assertEqual(saved["whitelist"], ["/tf"])         # unchanged
+        self.assertNotEqual(saved["fetched"], "01 Jan 2026 10:00")
+        self.assertEqual(app.fetched_label.get_text(), "Last fetched: " + saved["fetched"])
+
+    def test_refresh_failure_keeps_the_old_list(self):
+        app = self.make_app()
+        with patch.object(app, "run_local_topic_list", return_value=(False, "boom")):
+            app.refresh_topics_button.clicked()
+            self.wait_for(lambda: app.whitelist_request is None)
+        self.assertEqual(self.labels(app), ["/Odometry", "/tf"])
+        self.assertIn("No topics found. Is the drone on the same network", self.log(app))
+        self.assertTrue(app.refresh_topics_button.get_sensitive())
+        # Success without any topic name counts as a failure too.
+        with patch.object(app, "run_local_topic_list", return_value=(True, "warning only\n")):
+            app.refresh_topics_button.clicked()
+            self.wait_for(lambda: app.whitelist_request is None)
+        self.assertEqual(self.labels(app), ["/Odometry", "/tf"])
+
+    def test_stale_refresh_result_is_ignored(self):
+        app = self.make_app()
+        app.whitelist_request = object()       # a newer refresh is running
+        app.on_whitelist_topics_fetched(object(), True, "/new\n")
+        self.assertEqual(self.labels(app), ["/Odometry", "/tf"])
+
+    def test_demo_refresh_uses_a_fake_topic_list(self):
+        app = self.make_app()
+        with patch("gtk_app.subprocess.run", side_effect=AssertionError("no ros2 in demo")):
+            app.refresh_topics_button.clicked()
+            self.wait_for(lambda: app.whitelist_request is None)
+        self.assertIn("/livox/lidar", self.labels(app))
