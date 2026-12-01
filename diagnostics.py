@@ -22,6 +22,12 @@ def endpoint_file():
     return base / "OmniQuadGUI" / "connection.json"
 
 
+def foxglove_file():
+    """Where the Foxglove topic list is remembered (~/.local/state/...)."""
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return base / "OmniQuadGUI" / "foxglove.json"
+
+
 def read_settings(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -110,6 +116,44 @@ def save_endpoint(user, host, path=None):
     recent_ips = clean_recent_ips([host] + old_ips)
     with atomic_text_file(path, "utf-8") as output:
         json.dump({"user": user, "ip": host, "recent_ips": recent_ips},
+                  output, ensure_ascii=False)
+
+
+def clean_topic_list(value):
+    """Keep only topic names (texts starting with "/") from a stored list.
+
+    Anything that is not a list gives []; duplicates are dropped and the
+    order is kept.
+    """
+    if not isinstance(value, list):
+        return []
+    result = []
+    for item in value:
+        if isinstance(item, str) and item.startswith("/") and item not in result:
+            result.append(item)
+    return result
+
+
+def load_foxglove_state(path=None):
+    """Read foxglove.json: known topics, when they were fetched, whitelist.
+
+    A missing or damaged file (or wrong types inside) gives empty values.
+    """
+    data = read_settings(path or foxglove_file())
+    fetched = data.get("fetched")
+    return {"known_topics": clean_topic_list(data.get("known_topics")),
+            "fetched": fetched if isinstance(fetched, str) else "",
+            "whitelist": clean_topic_list(data.get("whitelist"))}
+
+
+def save_foxglove_state(known_topics, fetched, whitelist, path=None):
+    """Write foxglove.json (the folder is created if needed)."""
+    path = Path(path or foxglove_file())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with atomic_text_file(path, "utf-8") as output:
+        json.dump({"known_topics": clean_topic_list(list(known_topics)),
+                   "fetched": fetched if isinstance(fetched, str) else "",
+                   "whitelist": clean_topic_list(list(whitelist))},
                   output, ensure_ascii=False)
 
 

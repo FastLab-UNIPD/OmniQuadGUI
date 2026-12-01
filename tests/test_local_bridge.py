@@ -1,4 +1,6 @@
+import json
 import os
+import re
 import shlex
 import signal
 import socket
@@ -12,7 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from local_bridge import (LocalBridge, build_launch_argv, find_workspace_setups,  # noqa: E402
-                          is_same_program, port_listeners, port_of)
+                          is_same_program, port_listeners, port_of, whitelist_argument)
 from gi.repository import GLib  # noqa: E402
 
 
@@ -261,6 +263,76 @@ class LocalBridgeTests(unittest.TestCase):
         bridge = LocalBridge("foxglove_bridge", "true", "/opt/ros/jazzy/setup.bash")
         bridge.emit("Package 'foxglove_bridge' not found: ...")
         self.assertIn("sudo apt install ros-jazzy-foxglove-bridge", bridge.recent_lines[-1])
+
+    # ---- topic whitelist and restart ---------------------------------
+    def test_whitelist_argument_for_no_one_and_many_topics(self):
+        self.assertEqual(whitelist_argument([]), "")
+        self.assertEqual(whitelist_argument(None), "")
+        self.assertEqual(whitelist_argument(["/a"]), "topic_whitelist:='[\"^/a$\"]'")
+        self.assertEqual(whitelist_argument(["/a", "/b"]),
+                         "topic_whitelist:='[\"^/a$\", \"^/b$\"]'")
+        # Duplicates are dropped, the order is kept.
+        self.assertEqual(whitelist_argument(["/b", "/a", "/b"]),
+                         whitelist_argument(["/b", "/a"]))
+
+    def test_whitelist_argument_escapes_special_characters(self):
+        # bash must give back exactly the list; "." and "'" are escaped.
+        topics = ["/a.b", "/it's", "/x y", "/$HOME"]
+        argument = whitelist_argument(topics)
+        out = subprocess.run(["bash", "-c", "printf '%s' " + argument],
+                             capture_output=True, text=True).stdout
+        self.assertTrue(out.startswith("topic_whitelist:="))
+        regexes = json.loads(out[len("topic_whitelist:="):])
+        self.assertEqual(regexes, ["^" + re.escape(t) + "$" for t in topics])
+        self.assertIn("\\.", regexes[0])
+        # An anchored regex matches its own topic only.
+        self.assertTrue(re.fullmatch(regexes[0], "/a.b"))
+        self.assertFalse(re.fullmatch(regexes[0], "/aXb"))
+
+    def test_launched_command_contains_the_whitelist(self):
+        bridge = LocalBridge("fxb", "ros2 launch pkg f.xml", topic_whitelist=["/a", "/b", "/a"])
+        self.assertEqual(bridge.topic_whitelist, ["/a", "/b"])
+        self.assertEqual(bridge.command, "ros2 launch pkg f.xml")   # unchanged
+        self.assertEqual(bridge.launch_command(),
+                         "ros2 launch pkg f.xml " + whitelist_argument(["/a", "/b"]))
+        bridge.set_topic_whitelist([])
+        self.assertEqual(bridge.launch_command(), "ros2 launch pkg f.xml")   # no trailing space
+
+    def test_start_shows_and_runs_the_full_command(self):
+        # `sh -c 'sleep 30' x` : the extra argument is simply ignored.
+        bridge = self.make_bridge("sh -c 'sleep 30' x")
+        bridge.set_topic_whitelist(["/a"])
+        bridge.start()
+        self.assertIn("$ " + bridge.launch_command(), bridge.recent_lines)
+        # A copy started with a whitelist is still recognised as ours.
+        argv = ["sh", "-c", "sleep 30", "x", "topic_whitelist:=[\"^/a$\"]"]
+        self.assertTrue(is_same_program(argv, bridge.command, "fxb"))
+
+    def test_restart_when_stopped_just_starts(self):
+        bridge = self.make_bridge("sleep 30")
+        bridge.restart()
+        self.assertTrue(bridge.is_running())
+        self.assertFalse(bridge.restart_pending)
+
+    def test_restart_when_running_stops_and_starts_again(self):
+        bridge = self.make_bridge("sleep 30")
+        bridge.start()
+        old_pid = bridge.process.pid
+        bridge.restart()
+        self.assertTrue(bridge.restart_pending)
+        self.assertTrue(wait_until(lambda: bridge.is_running()
+                                   and bridge.process.pid != old_pid))
+        self.assertFalse(bridge.restart_pending)
+
+    def test_a_plain_stop_cancels_a_restart(self):
+        bridge = self.make_bridge("sleep 30")
+        bridge.start()
+        bridge.restart()
+        bridge.stop()
+        self.assertFalse(bridge.restart_pending)
+        self.assertTrue(wait_until(lambda: bridge.process is None))
+        wait_until(lambda: False, 0.3)       # give a wrong restart time to happen
+        self.assertFalse(bridge.is_running())
 
 
 if __name__ == "__main__":
