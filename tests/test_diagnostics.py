@@ -45,12 +45,60 @@ class DiagnosticTests(unittest.TestCase):
     def test_endpoint_only_overrides_connection_fields(self):
         path = self.temporary_file()
         save_endpoint("tester", "bench.local", path)
-        self.assertEqual(json.loads(path.read_text()), {"ip": "bench.local", "user": "tester"})
+        self.assertEqual(json.loads(path.read_text()), {
+            "ip": "bench.local", "user": "tester", "recent_ips": ["bench.local"]})
         path.write_text('{"user":"tester","ip":"bench.local","dry_run":false}')
         config = Mock(spec=Path)
         config.read_text.return_value = '{"user":"original","dry_run":true}'
         self.assertEqual(load_config(config, path)["user"], "tester")
         self.assertIs(load_config(config, path)["dry_run"], True)
+
+    def test_recent_ips_keep_three_newest_first(self):
+        path = self.temporary_file()
+        for host in ("1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4"):
+            save_endpoint("rock", host, path)
+        self.assertEqual(json.loads(path.read_text())["recent_ips"],
+                         ["4.4.4.4", "3.3.3.3", "2.2.2.2"])
+
+    def test_recent_ips_move_reused_ip_to_front_without_duplicates(self):
+        path = self.temporary_file()
+        for host in ("1.1.1.1", "2.2.2.2", "3.3.3.3", " 1.1.1.1 "):
+            save_endpoint("rock", host, path)
+        self.assertEqual(json.loads(path.read_text())["recent_ips"],
+                         ["1.1.1.1", "3.3.3.3", "2.2.2.2"])
+
+    def test_old_file_without_recent_ips_still_works(self):
+        path = self.temporary_file()
+        path.write_text('{"user": "tester", "ip": "old.local"}')
+        empty = Mock(spec=Path)
+        empty.read_text.return_value = "{}"
+        # The old saved IP counts as the newest recent one.
+        self.assertEqual(load_config(empty, path)["recent_ips"], ["old.local"])
+        save_endpoint("tester", "new.local", path)
+        self.assertEqual(json.loads(path.read_text())["recent_ips"],
+                         ["new.local", "old.local"])
+
+    def test_corrupt_recent_ips_are_ignored(self):
+        path = self.temporary_file()
+        empty = Mock(spec=Path)
+        empty.read_text.return_value = "{}"
+        for bad in ('"1.1.1.1"', "5", "null", "{}"):
+            path.write_text('{"recent_ips": %s}' % bad)
+            self.assertEqual(load_config(empty, path)["recent_ips"], [])
+        path.write_text('{"recent_ips": ["1.1.1.1", 3, "", "  ", null, "2.2.2.2"]}')
+        self.assertEqual(load_config(empty, path)["recent_ips"], ["1.1.1.1", "2.2.2.2"])
+        save_endpoint("tester", "3.3.3.3", path)
+        self.assertEqual(json.loads(path.read_text())["recent_ips"],
+                         ["3.3.3.3", "1.1.1.1", "2.2.2.2"])
+
+    def test_load_config_exposes_recent_ips_without_user_or_ip(self):
+        path = self.temporary_file()
+        path.write_text('{"recent_ips": ["5.5.5.5", "6.6.6.6"]}')
+        config = Mock(spec=Path)
+        config.read_text.return_value = '{"user":"original","ip":"9.9.9.9"}'
+        settings = load_config(config, path)
+        self.assertEqual(settings["recent_ips"], ["5.5.5.5", "6.6.6.6"])
+        self.assertEqual(settings["ip"], "9.9.9.9")   # user/ip untouched
 
     def test_csv_round_trip_and_failed_export_preserves_previous_file(self):
         path = self.temporary_file()

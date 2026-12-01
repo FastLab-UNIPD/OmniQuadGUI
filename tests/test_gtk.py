@@ -154,6 +154,38 @@ class GtkDemoTests(unittest.TestCase):
         # The rotor is gone again: the refresh button is back.
         self.assertEqual(app.local_bridge_status.action.get_visible_child_name(), "refresh")
 
+    def test_login_ip_field_suggests_recent_ips(self):
+        import json
+        import tempfile
+        import gtk_app
+        # A temporary state folder: the real connection.json is never touched.
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        state = os.path.join(folder.name, "OmniQuadGUI")
+        os.makedirs(state)
+        with open(os.path.join(state, "connection.json"), "w") as stream:
+            json.dump({"user": "rock", "ip": "10.0.0.1",
+                       "recent_ips": ["10.0.0.1", "10.0.0.2", "10.0.0.3"]}, stream)
+        with patch.dict(os.environ, {"XDG_STATE_HOME": folder.name}), \
+                patch("gtk_app.create_local_bridge"):
+            app = gtk_app.OmniQuadApp(demo=False)
+        # Closing the window must not call Gtk.main_quit (no main loop runs here).
+        app.start_window.disconnect_by_func(gtk_app.Gtk.main_quit)
+        self.addCleanup(app.start_window.destroy)
+        # The field starts with the last used IP and offers all three.
+        self.assertEqual(app.ip_entry.get_text(), "10.0.0.1")
+        self.assertEqual([row[0] for row in app.ip_store],
+                         ["10.0.0.1", "10.0.0.2", "10.0.0.3"])
+        completion = app.ip_entry.get_completion()
+        self.assertIs(completion.get_model(), app.ip_store)
+        self.assertEqual(completion.get_minimum_key_length(), 0)
+        # Emptying the field shows the suggestions; typing text does not.
+        with patch.object(app, "show_ip_suggestions") as show:
+            app.ip_entry.set_text("10.0")
+            show.assert_not_called()
+            app.ip_entry.set_text("")
+            show.assert_called_once()
+
     def test_reconnect_opens_a_fresh_login(self):
         import gtk_app
         sessions = []

@@ -297,6 +297,34 @@ class OmniQuadApp:
     # ------------------------------------------------------------------
     # Start window
     # ------------------------------------------------------------------
+    def setup_ip_suggestions(self):
+        """Offer the last used drone IPs as suggestions under the IP field.
+
+        A Gtk.EntryCompletion shows a small list under the text box.  Typing
+        filters the list, and clicking an IP fills the field.
+        """
+        # The list of suggestions: one text column with the recent IPs.
+        self.ip_store = Gtk.ListStore(str)
+        for recent_ip in self.config["recent_ips"]:
+            self.ip_store.append([recent_ip])
+        completion = Gtk.EntryCompletion()
+        completion.set_model(self.ip_store)
+        completion.set_text_column(0)
+        completion.set_minimum_key_length(0)   # also suggest when nothing is typed
+        completion.set_inline_completion(False)
+        self.ip_completion = completion
+        self.ip_entry.set_completion(completion)
+        self.ip_entry.connect("changed", self.on_ip_entry_changed)
+
+    def on_ip_entry_changed(self, entry):
+        """When the IP field becomes empty, show all suggestions again."""
+        if entry.get_text() == "" and len(self.ip_store) > 0:
+            self.show_ip_suggestions()
+
+    def show_ip_suggestions(self):
+        """Open the suggestion list under the IP field."""
+        self.ip_completion.complete()
+
     def show_start_window(self):
         """The first window: ask for the drone IP and the password."""
         window = Gtk.Window(title="OmniQuadGUI - connect to drone")
@@ -361,6 +389,7 @@ class OmniQuadApp:
         self.ip_entry = add_field_row(1, "Drone IP", "globe")
         self.ip_entry.set_text(self.config["ip"])      # remembered last time
         self.ip_entry.set_placeholder_text("e.g. 192.168.1.50")
+        self.setup_ip_suggestions()
 
         # -- password row --
         self.password_entry = add_field_row(2, "Password", "lock")

@@ -30,6 +30,39 @@ def read_settings(path):
     return data if isinstance(data, dict) else {}
 
 
+MAX_RECENT_IPS = 3     # how many drone IPs the login window remembers
+
+
+def clean_recent_ips(value):
+    """Turn the stored "recent_ips" value into a clean list of IP texts.
+
+    Anything that is not a list is ignored.  Inside a list we keep only
+    non-empty texts, without spaces around them and without duplicates.
+    The result is never longer than MAX_RECENT_IPS.
+    """
+    if not isinstance(value, list):
+        return []
+    result = []
+    for item in value:
+        if isinstance(item, str) and item.strip() and item.strip() not in result:
+            result.append(item.strip())
+    return result[:MAX_RECENT_IPS]
+
+
+def remembered_ips(endpoint):
+    """All recent IPs in a connection.json dict, the saved "ip" first.
+
+    Files written by older versions only have "ip" (no "recent_ips"), so
+    that IP is counted as the newest recent one and is never lost.
+    """
+    ips = []
+    if isinstance(endpoint.get("ip"), str):
+        ips.append(endpoint["ip"])
+    if isinstance(endpoint.get("recent_ips"), list):
+        ips.extend(endpoint["recent_ips"])
+    return clean_recent_ips(ips)
+
+
 def load_config(path=CONFIG_FILE, state_path=None):
     # ros_setup: ROS setup.bash for the local Foxglove bridge ("" = find
     # it automatically in /opt/ros, see local_bridge.py).
@@ -47,6 +80,9 @@ def load_config(path=CONFIG_FILE, state_path=None):
     endpoint = read_settings(state_path or endpoint_file())
     if all(isinstance(endpoint.get(k), str) and endpoint[k].strip() for k in ("user", "ip")):
         settings.update(user=endpoint["user"], ip=endpoint["ip"])
+    # The recent IPs are read on their own: they work even if the file
+    # has no user / ip (and old files without them simply give []).
+    settings["recent_ips"] = remembered_ips(endpoint)
     return settings
 
 
@@ -67,8 +103,14 @@ def atomic_text_file(path, encoding):
 def save_endpoint(user, host, path=None):
     path = path or endpoint_file()
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Newest IP first, then the older ones from the existing file
+    # (including its "ip", for files written by older versions).
+    # clean_recent_ips() removes duplicates and keeps only 3.
+    old_ips = remembered_ips(read_settings(path))
+    recent_ips = clean_recent_ips([host] + old_ips)
     with atomic_text_file(path, "utf-8") as output:
-        json.dump({"user": user, "ip": host}, output, ensure_ascii=False)
+        json.dump({"user": user, "ip": host, "recent_ips": recent_ips},
+                  output, ensure_ascii=False)
 
 
 def export_csv(path, columns, rows):

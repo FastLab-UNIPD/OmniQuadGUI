@@ -96,9 +96,11 @@ the header bar shows an amber **Demo** status — but:
   sequences with a small pretend state, and the log area fills as
   usual. Perfect for trying the GUI before the drone is on your desk.
 
-The app remembers the user and host after a successful SSH check. These two
-fields are stored in `$XDG_STATE_HOME/OmniQuadGUI/connection.json` (default
-base `~/.local/state`). Removing this file restores the defaults from the repo.
+The app remembers the user and host after a successful SSH check. The Drone IP
+field starts with the last IP, and emptying it lists the last 3 IPs you
+connected to (typing filters the list), so you can pick one. All of this is
+stored in `$XDG_STATE_HOME/OmniQuadGUI/connection.json` (default base
+`~/.local/state`). Removing this file restores the defaults from the repo.
 To open the demo directly, run `python3 main.py --demo`.
 Login passwords stay in memory.
 
@@ -138,7 +140,7 @@ saves the displayed topics, including after disconnect.
 ```
 
 - `user` — the login name on the drone.
-- `ip` — initial host when there is no saved connection for this user.
+- `ip` — initial host when there is no saved connection (the last 3 used IPs are kept in the saved file, not here).
 - `dry_run` — leave `true` for now: the Shutdown button will
   *print what it would run* instead of actually shutting the drone down.
 - `demo_user` / `demo_password` — login that opens the GUI in demo mode
