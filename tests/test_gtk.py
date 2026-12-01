@@ -377,6 +377,50 @@ class GtkTabsAndWhitelistTests(unittest.TestCase):
         self.assertTrue(app.refresh_topics_button.get_sensitive())
         self.assertTrue(app.start_local_button.get_sensitive())
 
+    def test_foxglove_tab_dot_follows_the_bridge_state(self):
+        app = self.make_app()
+        self.assertEqual(app.foxglove_dot_state, "stopped")
+        self.assertEqual(app.foxglove_dot.get_tooltip_text(), "Foxglove bridge: stopped")
+        # Bridge starts: the card updates, and so does the dot.
+        self.bridge.is_running = lambda: True
+        app.update_local_bridge_widgets()
+        self.assertEqual(app.foxglove_dot_state, "running")
+        self.assertEqual(app.foxglove_dot.get_tooltip_text(), "Foxglove bridge: running")
+        # Stop in progress: amber.
+        self.bridge.stopping = True
+        app.update_local_bridge_widgets()
+        self.assertEqual(app.foxglove_dot_state, "stopping")
+        # Ended.
+        self.bridge.stopping = False
+        self.bridge.is_running = lambda: False
+        app.update_local_bridge_widgets()
+        self.assertEqual(app.foxglove_dot_state, "stopped")
+
+    def test_tab_buttons_switch_the_pages(self):
+        app = self.make_app()
+        self.assertEqual(app.right_stack.get_visible_child_name(), "drone")
+        app.tab_buttons["foxglove"].set_active(True)
+        self.assertEqual(app.right_stack.get_visible_child_name(), "foxglove")
+        app.tab_buttons["mavlink"].clicked()
+        self.assertEqual(app.right_stack.get_visible_child_name(), "mavlink")
+        # Changing the page from code moves the pressed button too.
+        app.right_stack.set_visible_child_name("drone")
+        self.assertTrue(app.tab_buttons["drone"].get_active())
+
+    def test_no_dot_without_a_local_bridge_section(self):
+        import gtk_app
+        from gtk_app import OmniQuadApp
+        commands = gtk_app.load_commands()
+        commands.pop("local_bridge", None)
+        with patch("gtk_app.load_commands", return_value=commands):
+            app = OmniQuadApp(demo=True)
+        self.addCleanup(GtkDemoTests.close_app, app)
+        self.assertIsNone(app.local_bridge)
+        self.assertIsNone(app.foxglove_dot)
+        app.update_foxglove_tab_dot()          # must not fail
+        app.tab_buttons["foxglove"].set_active(True)
+        self.assertEqual(app.right_stack.get_visible_child_name(), "foxglove")
+
     def test_whitelist_card_shows_saved_topics_with_checks(self):
         app = self.make_app(whitelist=["/tf", "/gone"])
         self.assertEqual(app.fetched_label.get_text(), "Last fetched: 01 Jan 2026 10:00")

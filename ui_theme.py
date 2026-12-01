@@ -272,7 +272,7 @@ window.oq-window entry selection {
 }
 
 /* ---- tab buttons of the right panel (Drone / Foxglove / MAVLink) -------- */
-window.oq-window stackswitcher button {
+window.oq-window .oq-tab {
     background-image: none;
     background-color: @oq_surface;
     border: 1px solid @oq_border;
@@ -283,10 +283,10 @@ window.oq-window stackswitcher button {
     padding: 5px 18px;
     min-height: 0;
 }
-window.oq-window stackswitcher button:first-child { border-radius: 8px 0 0 8px; }
-window.oq-window stackswitcher button:last-child { border-radius: 0 8px 8px 0; }
-window.oq-window stackswitcher button:hover { background-color: #303030; color: @oq_text; }
-window.oq-window stackswitcher button:checked {
+window.oq-window .oq-tab:first-child { border-radius: 8px 0 0 8px; }
+window.oq-window .oq-tab:last-child { border-radius: 0 8px 8px 0; }
+window.oq-window .oq-tab:hover { background-color: #303030; color: @oq_text; }
+window.oq-window .oq-tab:checked {
     background-image: linear-gradient(to bottom, #d9461a, #f4733d);
     border-color: #b8431d;
     color: #ffffff;

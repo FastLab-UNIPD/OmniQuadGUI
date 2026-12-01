@@ -30,7 +30,7 @@ from mavlink import (build_set_command, check_ip, demo_answers, is_configured,
                      mavlink_settings, parse_current_ip)
 
 # Colours, icons, button styles and the rotor loading animation.
-from ui_theme import (GREEN_COLOR, RED_COLOR, BridgeStatus, ConnectionStatus, RotorSpinner, apply_theme,
+from ui_theme import (AMBER_COLOR, GREEN_COLOR, RED_COLOR, load_icon_pixbuf, BridgeStatus, ConnectionStatus, RotorSpinner, apply_theme,
                       load_icon, make_button, make_card, make_column_title, style_terminal,
                       style_window)
 
@@ -1177,9 +1177,7 @@ class OmniQuadApp:
         self.right_stack.add_titled(drone_page, "drone", "Drone")
         self.right_stack.add_titled(self.build_foxglove_page(), "foxglove", "Foxglove")
         self.right_stack.add_titled(mavlink_page, "mavlink", "MAVLink")
-        self.right_switcher = Gtk.StackSwitcher()
-        self.right_switcher.set_stack(self.right_stack)
-        self.right_switcher.set_halign(Gtk.Align.START)
+        self.right_switcher = self.build_tab_buttons()
         outer.pack_start(self.right_switcher, False, False, 0)
         outer.pack_start(self.right_stack, True, True, 0)
 
@@ -1189,6 +1187,86 @@ class OmniQuadApp:
         # until that first check has succeeded it stays disabled, too.
         self.update_shell_button_state()
         return outer
+
+    # ------------------------------------------------------------------
+    # The tab buttons (Drone / Foxglove / MAVLink)
+    # ------------------------------------------------------------------
+    def build_tab_buttons(self):
+        """A row of tab buttons that switch self.right_stack.
+
+        Gtk.StackSwitcher cannot show a small dot next to the text, so we
+        build the same thing by hand: linked radio buttons (only one of
+        them is "pressed" at a time).  set_mode(False) makes them look
+        like normal buttons instead of round radio circles.
+        The Foxglove tab gets a coloured dot that shows the bridge state.
+        """
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        row.get_style_context().add_class("linked")     # joined, rounded ends
+        row.set_halign(Gtk.Align.START)
+        self.tab_buttons = {}
+        self.foxglove_dot = None
+        first_button = None
+        for page_name, title in (("drone", "Drone"), ("foxglove", "Foxglove"),
+                                 ("mavlink", "MAVLink")):
+            button = Gtk.RadioButton()
+            if first_button is None:
+                first_button = button
+            else:
+                button.join_group(first_button)         # one pressed at a time
+            button.set_mode(False)
+            button.get_style_context().add_class("oq-tab")
+            # Inside the button: [dot] text  (the dot only on Foxglove).
+            content = Gtk.Box(spacing=7)
+            content.set_halign(Gtk.Align.CENTER)
+            if page_name == "foxglove" and self.local_bridge is not None:
+                self.foxglove_dot = Gtk.Image()
+                self.foxglove_dot.set_pixel_size(10)
+                content.pack_start(self.foxglove_dot, False, False, 0)
+            content.pack_start(Gtk.Label(label=title), False, False, 0)
+            button.add(content)
+            button.connect("toggled", self.on_tab_toggled, page_name)
+            row.pack_start(button, False, False, 0)
+            self.tab_buttons[page_name] = button
+        # If something else changes the page, the pressed button follows.
+        self.right_stack.connect("notify::visible-child-name", self.on_page_changed)
+        # The first page ("drone") is the one shown at the start.
+        self.tab_buttons["drone"].set_active(True)
+        self.update_foxglove_tab_dot()
+        return row
+
+    def on_tab_toggled(self, button, page_name):
+        """A tab button was pressed: show its page."""
+        if button.get_active():
+            self.right_stack.set_visible_child_name(page_name)
+
+    def on_page_changed(self, stack, _param):
+        name = stack.get_visible_child_name()
+        if name in self.tab_buttons:        # (it is None while building)
+            self.tab_buttons[name].set_active(True)
+
+    def update_foxglove_tab_dot(self, state=None):
+        """Colour the dot on the Foxglove tab.
+
+        state: "running" (green), "stopped" (red), "stopping" (amber) or
+        "unknown" (grey).  Without a state, ask the bridge itself.
+        """
+        if getattr(self, "foxglove_dot", None) is None:
+            return                      # no bridge configured: no dot
+        if state is None:
+            if self.local_bridge.stopping:
+                state = "stopping"
+            else:
+                state = "running" if self.local_bridge.is_running() else "stopped"
+        color = {"running": GREEN_COLOR, "stopped": RED_COLOR,
+                 "stopping": AMBER_COLOR, "unknown": "#8f8f8f"}[state]
+        words = {"running": "running", "stopped": "stopped",
+                 "stopping": "stopping", "unknown": "status unknown"}[state]
+        pixbuf = load_icon_pixbuf("dot", 10, color)
+        if pixbuf is not None:
+            self.foxglove_dot.set_from_gicon(pixbuf, Gtk.IconSize.BUTTON)
+            self.foxglove_dot.set_pixel_size(10)
+        self.foxglove_dot_state = state
+        self.foxglove_dot.set_tooltip_text("Foxglove bridge: " + words)
 
     def build_foxglove_page(self):
         """The Foxglove tab: the bridge card, and next to it the whitelist."""
@@ -1515,6 +1593,7 @@ class OmniQuadApp:
         self.local_toggle.set_visible_child_name("stop" if running else "start")
         self.start_local_button.set_sensitive(True)
         self.stop_local_button.set_sensitive(True)
+        self.update_foxglove_tab_dot()
 
     def on_start_local_bridge(self, button):
         self.local_bridge.start()
@@ -1542,6 +1621,7 @@ class OmniQuadApp:
         state, text, message = self.local_bridge.describe_check(result)
         self.local_bridge_status.set_checking(False)
         self.local_bridge_status.set_state(state, text)
+        self.update_foxglove_tab_dot(state)
         self.show_local_bridge_output(message)
         return False
 
@@ -1550,6 +1630,7 @@ class OmniQuadApp:
         # spin the rotor and block the button until it has ended.
         self.stop_local_button.set_sensitive(False)
         self.local_bridge_status.set_checking(True)
+        self.update_foxglove_tab_dot("stopping")
         self.local_bridge.stop()
 
     # ------------------------------------------------------------------
