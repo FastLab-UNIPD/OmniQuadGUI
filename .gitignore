@@ -1,3 +1,6 @@
 __pycache__/
 *.py[cod]
 development/
+
+# agent worktrees (Claude Code)
+.claude/worktrees/
