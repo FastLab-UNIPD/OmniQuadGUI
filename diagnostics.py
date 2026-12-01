@@ -107,6 +107,7 @@ def atomic_text_file(path, encoding):
 
 
 def save_endpoint(user, host, path=None):
+    host = host.strip()           # " 10.0.0.1 " and "10.0.0.1" are the same IP
     path = path or endpoint_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     # Newest IP first, then the older ones from the existing file
