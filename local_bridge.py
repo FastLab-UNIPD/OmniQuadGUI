@@ -13,6 +13,14 @@ Why it is started through `bash -i`:
   If `ros2` is still not found, /opt/ros/<distro>/setup.bash is sourced
   as a fallback (or the file named by "ros_setup" in config.json).
 
+Extra ROS workspaces ("ros_workspaces" in config.json):
+  The bridge must know the message definitions of every topic it shows
+  (e.g. px4_msgs for /fmu/... topics).  Packages like px4_msgs are not in
+  /opt/ros but in a workspace you built yourself, so each workspace
+  listed in "ros_workspaces" is sourced too, ALWAYS (not only as a
+  fallback), after the base ROS setup.  Missing workspaces are skipped
+  with a note in the log, so the same config.json works on every PC.
+
 How it is stopped:
   The program runs in its own process group, so one signal reaches
   `ros2 launch` AND the nodes it started.  First Ctrl+C (SIGINT, the
@@ -31,6 +39,7 @@ A bridge that is already running:
 import collections
 import glob
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -172,19 +181,58 @@ def find_ros_setup(configured=""):
     return candidates[-1] if candidates else ""
 
 
-def build_launch_argv(command, ros_setup):
+def workspace_setup(workspace, base_dir):
+    """The setup.bash of one ROS workspace ("" if it cannot be found).
+
+    `workspace` may be:
+      - the workspace folder           (~/ros2_ws          -> install/setup.bash)
+      - its install folder             (~/ros2_ws/install  -> setup.bash)
+      - a setup.bash file itself
+    "~" means your home folder; a relative path is relative to `base_dir`
+    (the app folder), e.g. "../PX4-OmniQuads_CONFIGS/px4_ros_com_ws".
+    """
+    path = os.path.expanduser(workspace)
+    if not os.path.isabs(path):
+        path = os.path.join(base_dir, path)
+    path = os.path.normpath(path)
+    for candidate in (os.path.join(path, "install", "setup.bash"),
+                      os.path.join(path, "setup.bash"),
+                      path):
+        if os.path.isfile(candidate):
+            return candidate
+    return ""
+
+
+def find_workspace_setups(workspaces, base_dir):
+    """Split the configured workspaces into (setup files found, entries missing)."""
+    found, missing = [], []
+    for workspace in workspaces:
+        setup = workspace_setup(workspace, base_dir)
+        if setup:
+            found.append(setup)
+        else:
+            missing.append(workspace)
+    return found, missing
+
+
+def build_launch_argv(command, ros_setup, workspace_setups=()):
     """The exact program + arguments used to start `command`.
 
     Example result:
         ["bash", "-ic",
          "command -v ros2 >/dev/null 2>&1 || source /opt/ros/jazzy/setup.bash; "
+         "source /home/me/ros2_ws/install/setup.bash; "
          "exec ros2 launch foxglove_bridge foxglove_bridge_launch.xml"]
+    The base ROS setup comes first (only if ros2 is missing), then every
+    workspace (always: they add packages such as px4_msgs on top).
     `exec` replaces bash with the command, so stopping it is simple.
     """
     script = ""
     if ros_setup:
         script += ("command -v ros2 >/dev/null 2>&1 || source "
                    + shlex.quote(ros_setup) + "; ")
+    for setup in workspace_setups:
+        script += "source " + shlex.quote(setup) + "; "
     script += "exec " + command
     return ["bash", "-ic", script]
 
@@ -199,11 +247,18 @@ class LocalBridge:
     opens later can still show what happened before.
     """
 
-    def __init__(self, name, command, ros_setup="", address=""):
+    def __init__(self, name, command, ros_setup="", address="",
+                 workspaces=(), base_dir=None):
         self.name = name
         self.command = command
         self.port = port_of(address)      # checked by check(); None = skip
         self.ros_setup = find_ros_setup(ros_setup)
+        # Extra ROS workspaces (config.json "ros_workspaces"); relative
+        # paths start from the app folder.
+        base_dir = base_dir or os.path.dirname(os.path.abspath(__file__))
+        self.workspace_setups, self.missing_workspaces = \
+            find_workspace_setups(workspaces, base_dir)
+        self.hinted_packages = set()      # message packages already explained
         self.process = None
         self.stopping = False             # True after we asked it to stop
         self.recent_lines = collections.deque(maxlen=300)
@@ -230,10 +285,15 @@ class LocalBridge:
         env["RCUTILS_COLORIZED_OUTPUT"] = "0"
         env["RCUTILS_LOGGING_BUFFERED_STREAM"] = "0"
         self.stopping = False
+        for setup in self.workspace_setups:
+            self.emit("Using ROS workspace: " + setup)
+        for workspace in self.missing_workspaces:
+            self.emit("ROS workspace not found, skipped: " + workspace)
         self.emit("$ " + self.command)
         try:
             self.process = subprocess.Popen(
-                build_launch_argv(self.command, self.ros_setup),
+                build_launch_argv(self.command, self.ros_setup,
+                                  self.workspace_setups),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,      # errors into the same stream
@@ -479,6 +539,17 @@ class LocalBridge:
         if "ros2: command not found" in text:
             return ("Tip: ROS 2 was not found. Source ROS in ~/.bashrc, or set "
                     "\"ros_setup\" in config.json to your setup.bash.")
+        # e.g. "Failed to load schemaDefinition for topic ... package
+        # 'px4_msgs' not found": the bridge does not know this message
+        # type.  Explain it once per package, not on each of many lines.
+        missing = re.search(r"package '([^']+)' not found", line)
+        if missing and missing.group(1) not in self.hinted_packages:
+            package = missing.group(1)
+            self.hinted_packages.add(package)
+            return ("Tip: the message package '" + package + "' is not in "
+                    "the bridge's ROS setup, so Foxglove cannot show its "
+                    "topics. Build it in a ROS workspace on this PC and add "
+                    "that workspace to \"ros_workspaces\" in config.json.")
         if "address already in use" in text:
             return ("Tip: another program already uses this port. Bridges of "
                     "your own user are restarted automatically, so it is "

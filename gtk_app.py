@@ -73,7 +73,7 @@ def create_local_bridge(commands, config):
     if not local:
         return None
     return LocalBridge(local["name"], local["command"], config.get("ros_setup", ""),
-                       local.get("address", ""))
+                       local.get("address", ""), config.get("ros_workspaces", []))
 
 
 class WidgetGroup:

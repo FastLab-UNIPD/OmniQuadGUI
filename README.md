@@ -132,7 +132,8 @@ saves the displayed topics, including after disconnect.
     "dry_run": true,
     "demo_user": "demo",
     "demo_password": "demo",
-    "ros_setup": ""
+    "ros_setup": "",
+    "ros_workspaces": ["../PX4-OmniQuads_CONFIGS/px4_ros_com_ws"]
 }
 ```
 
@@ -146,6 +147,12 @@ saves the displayed topics, including after disconnect.
 - `ros_setup` — only for the local Foxglove bridge: the ROS `setup.bash`
   to use if `ros2` is not already set up by your `~/.bashrc`. Leave it
   empty to find it automatically in `/opt/ros/`.
+- `ros_workspaces` — only for the local Foxglove bridge: your own ROS
+  workspaces that hold message packages the drone's topics use (for example
+  `px4_msgs` in `px4_ros_com_ws`). Each one is always sourced after ROS
+  itself. Give the workspace folder, its `install` folder or a `setup.bash`;
+  `~` is your home folder and a relative path starts at the app folder.
+  Workspaces that do not exist on a PC are skipped (the log says so).
 
 ## How SSH works on Ubuntu
 
@@ -277,13 +284,22 @@ program that runs on **this computer**, not on the drone:
   only looks; it never connects to the bridge or changes anything.
 - Its output appears in the **Background command log** with the prefix
   `[foxglove]` (including what it printed before the main window opened).
-  Common problems come with a tip: bridge not installed, ROS not found, or
-  port 8765 already in use by a different program or another user.
+  Common problems come with a tip: bridge not installed, ROS not found,
+  port 8765 already in use by a different program or another user, or a
+  message package missing (see below).
 - ROS setup: the app itself runs without ROS (that keeps the window from
   freezing), so the bridge is started through `bash -i`, which reads your
   `~/.bashrc` — the same ROS setup (and `ROS_DOMAIN_ID`) as in a normal
   terminal. If `ros2` is still not found, `/opt/ros/<distro>/setup.bash` is
   used (or `ros_setup` from `config.json`).
+- Message packages: to show a topic, the bridge needs that topic's message
+  definition on **this PC**. The drone's `/fmu/...` topics use `px4_msgs` and
+  `/livox/lidar` uses `livox_ros_driver2`; neither comes with ROS. Without
+  them the log fills with *Failed to load schemaDefinition ... package
+  'px4_msgs' not found* and Foxglove cannot display those topics. Build the
+  package in a workspace on this PC and list that workspace in
+  `ros_workspaces` in `config.json`; the log shows *Using ROS workspace: ...*
+  for each one it sources.
 - Note: `foxglove_bridge` listens on **all network interfaces** by default
   (`0.0.0.0:8765`), so other computers on the same network can connect to
   it too.

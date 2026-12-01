@@ -4,5 +4,6 @@
     "dry_run": true,
     "demo_user": "demo",
     "demo_password": "demo",
-    "ros_setup": ""
+    "ros_setup": "",
+    "ros_workspaces": ["../PX4-OmniQuads_CONFIGS/px4_ros_com_ws"]
 }
