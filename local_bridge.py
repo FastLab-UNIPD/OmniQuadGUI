@@ -38,6 +38,7 @@ A bridge that is already running:
 
 import collections
 import glob
+import json
 import os
 import re
 import shlex
@@ -237,6 +238,36 @@ def build_launch_argv(command, ros_setup, workspace_setups=()):
     return ["bash", "-ic", script]
 
 
+def whitelist_argument(topics):
+    """The launch argument that limits the bridge to some topics.
+
+    Returns "" for an empty list (= the bridge shows ALL topics).
+    Otherwise the argument is safe to append to a bash command line.
+    Example: ["/a", "/b_c"] gives
+        topic_whitelist:='["^/a$", "^/b_c$"]'
+    (the value is quoted with shlex.quote, so bash passes it on unchanged).
+    Each topic becomes an anchored regex ('^...$'), so "/a" does not
+    also let "/a_extra" through.  re.escape protects special characters.
+    """
+    clean = clean_topics(topics)
+    if not clean:
+        return ""
+    regexes = ["^" + re.escape(topic) + "$" for topic in clean]
+    # List text like ["^/a$", "^/b$"] (JSON quoting, which the launch file
+    # also reads correctly, e.g. a backslash is written as \\).
+    value = json.dumps(regexes, ensure_ascii=False)
+    return "topic_whitelist:=" + shlex.quote(value)
+
+
+def clean_topics(topics):
+    """A plain list of non-empty topic texts, without duplicates, same order."""
+    result = []
+    for topic in topics or ():
+        if isinstance(topic, str) and topic.strip() and topic.strip() not in result:
+            result.append(topic.strip())
+    return result
+
+
 class LocalBridge:
     """Start, watch and stop one local program.
 
@@ -248,7 +279,7 @@ class LocalBridge:
     """
 
     def __init__(self, name, command, ros_setup="", address="",
-                 workspaces=(), base_dir=None):
+                 workspaces=(), base_dir=None, topic_whitelist=()):
         self.name = name
         self.command = command
         self.port = port_of(address)      # checked by check(); None = skip
@@ -261,6 +292,11 @@ class LocalBridge:
         self.hinted_packages = set()      # message packages already explained
         self.process = None
         self.stopping = False             # True after we asked it to stop
+        # Topics the bridge may show (empty = all).  Added to the command
+        # when it starts; self.command itself never changes.
+        self.topic_whitelist = clean_topics(topic_whitelist)
+        # True while restart() waits for the old program to end.
+        self.restart_pending = False
         self.recent_lines = collections.deque(maxlen=300)
         self.on_output = None
         self.on_state_changed = None
@@ -268,6 +304,29 @@ class LocalBridge:
     # ------------------------------------------------------------------
     def is_running(self):
         return self.process is not None and self.process.poll() is None
+
+    def set_topic_whitelist(self, topics):
+        """Remember the topics for the NEXT start (does not restart)."""
+        self.topic_whitelist = clean_topics(topics)
+
+    def launch_command(self):
+        """The command really started: self.command + the whitelist (if any)."""
+        return (self.command + " " + whitelist_argument(self.topic_whitelist)).strip()
+
+    def restart(self):
+        """Stop the program (if it runs) and start it again.
+
+        If it runs, it is stopped without blocking and restart_pending is
+        set; on_process_ended() starts it again once it has really ended.
+        If it does not run, it is simply started.
+        A plain stop() afterwards clears restart_pending, so the program
+        then stays stopped.
+        """
+        if self.process is not None:       # running, or still stopping
+            self.stop()                    # (this clears restart_pending ...)
+            self.restart_pending = True    # ... so set it AFTER stop()
+            return
+        self.start()
 
     def start(self):
         """Start the program (does nothing if it already runs).
@@ -285,14 +344,16 @@ class LocalBridge:
         env["RCUTILS_COLORIZED_OUTPUT"] = "0"
         env["RCUTILS_LOGGING_BUFFERED_STREAM"] = "0"
         self.stopping = False
+        self.restart_pending = False
         for setup in self.workspace_setups:
             self.emit("Using ROS workspace: " + setup)
         for workspace in self.missing_workspaces:
             self.emit("ROS workspace not found, skipped: " + workspace)
-        self.emit("$ " + self.command)
+        command = self.launch_command()
+        self.emit("$ " + command)
         try:
             self.process = subprocess.Popen(
-                build_launch_argv(self.command, self.ros_setup,
+                build_launch_argv(command, self.ros_setup,
                                   self.workspace_setups),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -430,6 +491,7 @@ class LocalBridge:
         automatically if it does not end in time.
         wait=True (app closing): blocks until it has really ended.
         """
+        self.restart_pending = False      # a plain stop cancels a restart
         if self.process is None:
             return
         self.stopping = True
@@ -515,6 +577,9 @@ class LocalBridge:
             self.emit(self.name + " ended unexpectedly (exit code "
                       + str(code) + "). See the lines above for the reason.")
         self.notify_state()
+        if self.restart_pending:
+            self.restart_pending = False
+            self.start()
         return False
 
     def emit(self, line):

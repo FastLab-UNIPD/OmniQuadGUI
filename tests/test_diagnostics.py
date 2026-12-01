@@ -5,9 +5,11 @@ from pathlib import Path
 import shlex
 import tempfile
 import unittest
+import unittest.mock
 from unittest.mock import Mock
 
-from diagnostics import (COMMANDS_FILE, export_csv, load_commands, load_config,
+from diagnostics import (COMMANDS_FILE, export_csv, foxglove_file, load_foxglove_state,
+                         save_foxglove_state, load_commands, load_config,
                          save_endpoint, topic_list_command, topic_names)
 
 
@@ -130,6 +132,33 @@ class DiagnosticTests(unittest.TestCase):
     def test_only_unique_ros_names_are_returned(self):
         output = "bash: warning\n/Odometry\r\n /tf_static \n/Odometry\n/invalid name\n"
         self.assertEqual(topic_names(output), ["/Odometry", "/tf_static"])
+
+    def test_foxglove_file_is_in_the_state_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+                self.assertEqual(foxglove_file(),
+                                 Path(folder) / "OmniQuadGUI" / "foxglove.json")
+
+    def test_foxglove_state_is_saved_and_loaded(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "new" / "foxglove.json"      # folder is created
+            save_foxglove_state(["/a", "/b", "/a", "", "bad"], "2026-12-01 10:00", ["/b"], path)
+            self.assertEqual(load_foxglove_state(path),
+                             {"known_topics": ["/a", "/b"], "fetched": "2026-12-01 10:00",
+                              "whitelist": ["/b"]})
+
+    def test_foxglove_state_survives_missing_and_damaged_files(self):
+        empty = {"known_topics": [], "fetched": "", "whitelist": []}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "foxglove.json"
+            self.assertEqual(load_foxglove_state(path), empty)          # missing
+            for text in ("{", "[1]", "null", '{"known_topics": "/a", "fetched": 5, "whitelist": {}}'):
+                path.write_text(text, encoding="utf-8")
+                self.assertEqual(load_foxglove_state(path), empty)
+            path.write_text('{"known_topics": ["/a", 3, "", "x", "/a", "/b"], "fetched": "t"}',
+                            encoding="utf-8")
+            self.assertEqual(load_foxglove_state(path),
+                             {"known_topics": ["/a", "/b"], "fetched": "t", "whitelist": []})
 
 
 if __name__ == "__main__":
