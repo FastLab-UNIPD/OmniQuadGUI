@@ -25,6 +25,10 @@ from gi.repository import Gtk, GLib, Vte, Pango, Gdk, GdkPixbuf
 # The Foxglove bridge that runs on THIS computer (not on the drone).
 from local_bridge import LocalBridge, build_launch_argv
 
+# Reading and changing the drone's MAVLink output IP (no GUI code inside).
+from mavlink import (build_set_command, check_ip, demo_answers, is_configured,
+                     mavlink_settings, parse_current_ip)
+
 # Colours, icons, button styles and the rotor loading animation.
 from ui_theme import (GREEN_COLOR, RED_COLOR, BridgeStatus, ConnectionStatus, RotorSpinner, apply_theme,
                       load_icon, make_button, make_card, make_column_title, style_terminal,
@@ -98,6 +102,44 @@ class WidgetGroup:
 
     def get_sensitive(self):
         return all(widget.get_sensitive() for widget in self.widgets)
+
+
+class OptionalWidget:
+    """A widget that joins a WidgetGroup, but may be unavailable for good.
+
+    Example: the MAVLink card when commands.json has no MAVLink commands.
+    It is then always greyed out, and it does not count as "disabled"
+    when the group asks whether the drone controls are switched on.
+    """
+
+    def __init__(self, widget, available):
+        self.widget = widget
+        self.available = available
+
+    def set_sensitive(self, enabled):
+        self.widget.set_sensitive(enabled and self.available)
+
+    def get_sensitive(self):
+        return (not self.available) or self.widget.get_sensitive()
+
+
+def local_ip_towards(drone_ip):
+    """This PC's own address on the route to `drone_ip`, or "".  (any thread)
+
+    `ip route get <ip>` prints something like
+        "192.168.1.50 dev wlp4s0 src 192.168.1.40 ..."
+    and the word after "src" is the address we want.
+    """
+    if not drone_ip:
+        return ""
+    try:
+        route = subprocess.run(["ip", "route", "get", drone_ip], capture_output=True,
+                               text=True, timeout=3).stdout.split()
+        if "src" in route:
+            return route[route.index("src") + 1]
+    except (OSError, subprocess.TimeoutExpired, IndexError):
+        pass
+    return ""
 
 
 def feed_text(terminal, text):
@@ -817,6 +859,11 @@ class OmniQuadApp:
         self.topics_spinner.hide()
         if self.whitelist_spinner is not None:
             self.whitelist_spinner.hide()
+        self.mavlink_spinner.hide()
+        self.mavlink_confirm_box.hide()
+        self.mavlink_error_label.hide()
+        if is_configured(self.mavlink_settings):
+            self.mavlink_unconfigured_label.hide()
 
     def feed_demo_banner(self):
         """In demo mode the terminal shows a banner instead of ssh.
@@ -1086,6 +1133,7 @@ class OmniQuadApp:
         self.stop_command_button = self.make_stop_command_button()
         # Only filled when there is a Foxglove bridge (see build_whitelist_panel).
         self.whitelist_spinner = None
+        self.mavlink_spinner = None
 
         # ---- Page 1: Drone ------------------------------------------------
         # Top row: the small Drone host card; the rest of the row is free.
@@ -1109,10 +1157,16 @@ class OmniQuadApp:
         self.left_column_width.add_widget(host_card)
         self.left_column_width.add_widget(shell_panel)
 
+        # The MAVLink page also talks to the drone (over ssh), so it is
+        # part of the same on/off group.  The Foxglove page is not: it
+        # must keep working without a connection.
+        mavlink_page = self.build_mavlink_page()
+
         # Everything that talks to the DRONE is switched on/off together
-        # (set_drone_buttons_enabled).  Only the Drone page is in this
-        # group: the Foxglove page must keep working without a connection.
-        self.controls = WidgetGroup(host_card, bottom)
+        # (set_drone_buttons_enabled).
+        self.controls = WidgetGroup(
+            host_card, bottom,
+            OptionalWidget(self.mavlink_card, is_configured(self.mavlink_settings)))
 
         # ---- the pages and the tab buttons on top -------------------------
         # homogeneous=True: every page asks for the size of the biggest
@@ -1122,7 +1176,7 @@ class OmniQuadApp:
         self.right_stack.set_vhomogeneous(True)
         self.right_stack.add_titled(drone_page, "drone", "Drone")
         self.right_stack.add_titled(self.build_foxglove_page(), "foxglove", "Foxglove")
-        self.right_stack.add_titled(self.build_mavlink_page(), "mavlink", "MAVLink")
+        self.right_stack.add_titled(mavlink_page, "mavlink", "MAVLink")
         self.right_switcher = Gtk.StackSwitcher()
         self.right_switcher.set_stack(self.right_stack)
         self.right_switcher.set_halign(Gtk.Align.START)
@@ -1156,22 +1210,236 @@ class OmniQuadApp:
         return page
 
     def build_mavlink_page(self):
-        """The MAVLink tab (for now: one placeholder card)."""
+        """The MAVLink tab: one card at the top left."""
         page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         card = self.build_mavlink_panel()
         card.set_valign(Gtk.Align.START)
-        page.pack_start(card, True, True, 0)
+        page.pack_start(card, False, False, 0)
         return page
 
     def build_mavlink_panel(self):
-        """The MAVLINK card (placeholder, filled in later)."""
-        card, body = make_card("MAVLink", icon="pulse")
-        label = Gtk.Label(label="Coming next: change the IP the drone sends MAVLink to.")
-        label.set_xalign(0.0)
-        label.set_line_wrap(True)
-        label.get_style_context().add_class("oq-dim")
-        body.pack_start(label, False, False, 0)
+        """The MAVLINK OUTPUT card: read and change the drone's MAVLink IP.
+
+            MAVLINK OUTPUT                                (rotor)
+            The drone sends MAVLink (QGroundControl) to one IP ...
+            Current output IP: 192.168.1.20                  (refresh)
+            [ e.g. 192.168.1.20      ] [ Use this PC's IP ]
+            (inline error text)
+            [ Apply ]      -> click: warning + [Confirm change] [x]
+
+        The two commands that talk to the drone are in commands.json
+        ("mavlink" section).  Without them the whole card is greyed out.
+        """
+        # Read the settings once.  A broken section must not crash the app.
+        try:
+            self.mavlink_settings = mavlink_settings(self.commands)
+        except ValueError as error:
+            self.mavlink_settings = mavlink_settings({})
+            self.append_log(str(error))
+        configured = is_configured(self.mavlink_settings)
+        self.mavlink_request = None         # the running refresh (stale-result check)
+        self.mavlink_pending_ip = ""        # the IP waiting for "Confirm change"
+        self.demo_mavlink_ip = ""           # demo only: the pretend new IP
+        self.demo_mavlink_new_ip = ""
+        self.demo_mavlink_set_command = ""  # demo only: the command that is expected
+
+        self.mavlink_spinner = RotorSpinner()
+        card, body = make_card("MAVLink output", icon="pulse", extra=self.mavlink_spinner)
+        card.set_size_request(380, -1)
+        self.mavlink_card = card
+
+        text = Gtk.Label(label="The drone sends MAVLink (QGroundControl) to one IP address. "
+                               "After changing network, set it to this computer's IP.")
+        text.set_xalign(0.0)
+        text.set_line_wrap(True)
+        text.set_max_width_chars(44)
+        text.get_style_context().add_class("oq-dim")
+        body.pack_start(text, False, False, 0)
+
+        self.mavlink_unconfigured_label = Gtk.Label(
+            label='MAVLink commands are not configured yet (commands.json, "mavlink" section).')
+        self.mavlink_unconfigured_label.set_xalign(0.0)
+        self.mavlink_unconfigured_label.set_line_wrap(True)
+        self.mavlink_unconfigured_label.set_max_width_chars(44)
+        body.pack_start(self.mavlink_unconfigured_label, False, False, 0)
+
+        # Current IP + a small refresh button.
+        current_row = Gtk.Box(spacing=6)
+        self.mavlink_current_label = Gtk.Label(label="Current output IP: unknown")
+        self.mavlink_current_label.set_xalign(0.0)
+        current_row.pack_start(self.mavlink_current_label, True, True, 0)
+        self.mavlink_refresh_button = Gtk.Button()
+        self.mavlink_refresh_button.get_style_context().add_class("oq-icon-btn")
+        self.mavlink_refresh_button.set_tooltip_text("Read the current MAVLink output IP from the drone")
+        icon = load_icon("reconnect", 16, "#a3a3a3")
+        if icon is not None:
+            self.mavlink_refresh_button.add(icon)
+        else:
+            self.mavlink_refresh_button.set_label("Refresh")
+        self.mavlink_refresh_button.connect("clicked", self.on_mavlink_refresh)
+        current_row.pack_start(self.mavlink_refresh_button, False, False, 0)
+        body.pack_start(current_row, False, False, 0)
+
+        # New IP: text box + "Use this PC's IP".
+        entry_row = Gtk.Box(spacing=6)
+        self.mavlink_entry = Gtk.Entry()
+        self.mavlink_entry.set_placeholder_text("e.g. 192.168.1.20")
+        self.mavlink_entry.connect("changed", self.on_mavlink_entry_changed)
+        self.mavlink_entry.connect("activate", self.on_mavlink_apply)
+        entry_row.pack_start(self.mavlink_entry, True, True, 0)
+        self.mavlink_pc_button = make_button("Use this PC's IP", icon="laptop")
+        self.mavlink_pc_button.connect("clicked", self.on_mavlink_use_pc_ip)
+        entry_row.pack_start(self.mavlink_pc_button, False, False, 0)
+        body.pack_start(entry_row, False, False, 0)
+
+        # Inline error text (hidden until needed).
+        self.mavlink_error_label = Gtk.Label()
+        self.mavlink_error_label.set_xalign(0.0)
+        self.mavlink_error_label.set_line_wrap(True)
+        self.mavlink_error_label.set_max_width_chars(44)
+        # Light red text (Pango colours go from 0 to 65535).
+        red = Pango.AttrList()
+        red.insert(Pango.attr_foreground_new(65535, 35500, 35500))
+        self.mavlink_error_label.set_attributes(red)
+        body.pack_start(self.mavlink_error_label, False, False, 0)
+
+        # Apply, and (after one click) the same two-step confirmation as
+        # Shutdown: a warning plus Confirm / Cancel instead of Apply.
+        self.mavlink_apply_button = make_button("Apply", icon="play", style="primary",
+                                                centered=True)
+        self.mavlink_apply_button.connect("clicked", self.on_mavlink_apply)
+        body.pack_start(self.mavlink_apply_button, False, False, 0)
+
+        self.mavlink_confirm_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.mavlink_confirm_text = Gtk.Label()
+        self.mavlink_confirm_text.set_xalign(0.0)
+        self.mavlink_confirm_text.set_line_wrap(True)
+        self.mavlink_confirm_text.set_max_width_chars(44)
+        self.mavlink_confirm_box.pack_start(self.mavlink_confirm_text, False, False, 0)
+        buttons = Gtk.Box(spacing=6)
+        confirm = make_button("Confirm change", icon="power", style="danger", centered=True)
+        confirm.connect("clicked", self.on_mavlink_confirm)
+        cancel = make_button("", icon="close", centered=True)
+        cancel.set_tooltip_text("Cancel the change")
+        cancel.connect("clicked", self.on_mavlink_cancel)
+        buttons.pack_start(confirm, True, True, 0)
+        buttons.pack_start(cancel, False, False, 0)
+        self.mavlink_confirm_box.pack_start(buttons, False, False, 0)
+        body.pack_start(self.mavlink_confirm_box, False, False, 0)
+        self.mavlink_confirm_box.hide()     # see hide_until_needed
+
+        card.set_sensitive(False)           # needs the connection (controls group)
         return card
+
+    # ---- reading the current IP ----
+    def on_mavlink_refresh(self, button):
+        """Ask the drone for its current MAVLink output IP."""
+        if self.mavlink_request is not None:
+            return
+        request = object()
+        self.mavlink_request = request
+        self.mavlink_refresh_button.set_sensitive(False)
+        self.mavlink_spinner.show()
+        self.mavlink_spinner.start()
+
+        def done(success, returncode, output):
+            if self.closed or self.mavlink_request is not request:
+                return
+            self.mavlink_request = None
+            self.mavlink_spinner.stop()
+            self.mavlink_spinner.hide()
+            self.mavlink_refresh_button.set_sensitive(True)
+            ip = parse_current_ip(output) if success else None
+            if ip is None:
+                self.mavlink_current_label.set_text("Current output IP: unknown")
+                self.append_log("Could not read the MAVLink output IP from the drone. "
+                                "Check the read_command in commands.json.")
+                return
+            self.mavlink_current_label.set_text("Current output IP: " + ip)
+
+        self.run_ssh_background(self.mavlink_settings["read_command"], done,
+                                timeout_seconds=20)
+
+    # ---- the new IP ----
+    def on_mavlink_entry_changed(self, entry):
+        """Typing again removes the old error text and any open confirmation."""
+        self.mavlink_error_label.hide()
+        self.on_mavlink_cancel(None)
+
+    def on_mavlink_use_pc_ip(self, button):
+        """Fill the entry with this PC's address towards the drone (nothing is sent)."""
+        self.mavlink_pc_button.set_sensitive(False)
+        drone_ip = self.config.get("ip", "")
+
+        def work():
+            address = local_ip_towards(drone_ip)
+            GLib.idle_add(self.on_mavlink_pc_ip_found, address)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_mavlink_pc_ip_found(self, address):
+        """MAIN THREAD: show the address that was found."""
+        if self.closed:
+            return False
+        self.mavlink_pc_button.set_sensitive(True)
+        if address:
+            self.mavlink_entry.set_text(address)
+        else:
+            self.append_log("Could not find this computer's IP address towards the drone. "
+                            "Type it in by hand.")
+        return False
+
+    def on_mavlink_apply(self, button):
+        """First click: check the IP, then ask "are you sure?"."""
+        if not self.mavlink_apply_button.get_visible():
+            return                      # the confirmation is already open
+        try:
+            ip = check_ip(self.mavlink_entry.get_text())
+        except ValueError as error:
+            self.mavlink_error_label.set_text(str(error))
+            self.mavlink_error_label.show()
+            return
+        self.mavlink_error_label.hide()
+        self.mavlink_pending_ip = ip
+        self.mavlink_confirm_text.set_text(
+            "Set the MAVLink output to " + ip + "?\n"
+            "Do not change this during a flight: the ground station will "
+            "lose the drone until it reconnects.")
+        self.mavlink_apply_button.hide()
+        self.mavlink_confirm_box.show_all()
+
+    def on_mavlink_cancel(self, button):
+        """Back to the normal Apply button."""
+        self.mavlink_pending_ip = ""
+        self.mavlink_confirm_box.hide()
+        self.mavlink_apply_button.show()
+
+    def on_mavlink_confirm(self, button):
+        """Second click: really change the IP on the drone."""
+        ip = self.mavlink_pending_ip
+        self.on_mavlink_cancel(None)
+        if not ip:
+            return
+        try:
+            command = build_set_command(self.mavlink_settings, ip)
+        except ValueError as error:
+            self.mavlink_error_label.set_text(str(error))
+            self.mavlink_error_label.show()
+            return
+        self.demo_mavlink_set_command = command     # lets the demo recognise it
+        self.demo_mavlink_new_ip = ip
+        self.mavlink_apply_button.set_sensitive(False)
+        self.append_log("Setting the MAVLink output IP to " + ip + " ...")
+
+        def done(success, returncode, output):
+            self.mavlink_apply_button.set_sensitive(True)
+            if success:
+                self.append_log("MAVLink output IP set to " + ip + ".")
+                self.on_mavlink_refresh(None)
+            else:
+                self.append_log("Could not change the MAVLink output IP "
+                                "(see the command output above).")
+
+        self.run_ssh_background(command, done, timeout_seconds=30)
 
     # ------------------------------------------------------------------
     # Local Foxglove bridge (runs on THIS computer, not on the drone)
@@ -1860,6 +2128,16 @@ class OmniQuadApp:
                 return True, 0, ("Demo: container '" + name
                                  + "' stopped and removed.\n")
             return False, 1, "Error: container is not running (demo).\n"
+
+        # MAVLink tab: read the current IP / pretend the change worked.
+        mavlink = getattr(self, "mavlink_settings", {})
+        if mavlink.get("read_command") and ssh_command == mavlink["read_command"]:
+            if self.demo_mavlink_ip:
+                return True, 0, "udp out " + self.demo_mavlink_ip + ":" + str(mavlink["port"])
+            return True, 0, demo_answers()
+        if ssh_command and ssh_command == self.demo_mavlink_set_command:
+            self.demo_mavlink_ip = self.demo_mavlink_new_ip
+            return True, 0, "Demo: MAVLink output changed (simulated).\n"
 
         # List ROS topics: a small, realistic-looking fake list.
         if "ros2 topic list" in ssh_command:

@@ -337,7 +337,8 @@ class FakeBridge:
 
 @unittest.skipUnless(sys.platform.startswith("linux") and os.getenv("DISPLAY"), "GTK display required")
 class GtkTabsAndWhitelistTests(unittest.TestCase):
-    def make_app(self, whitelist=(), known=("/Odometry", "/tf"), fetched="01 Jan 2026 10:00"):
+    def make_app(self, whitelist=(), known=("/Odometry", "/tf"), fetched="01 Jan 2026 10:00",
+                 mavlink=None):
         """A demo window with a fake bridge and a temporary state folder."""
         import tempfile
         from diagnostics import save_foxglove_state
@@ -347,9 +348,14 @@ class GtkTabsAndWhitelistTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         save_foxglove_state(list(known), fetched, list(whitelist))
+        import gtk_app
         from gtk_app import OmniQuadApp
         self.bridge = FakeBridge(whitelist)
-        app = OmniQuadApp(demo=True, local_bridge=self.bridge)
+        commands = gtk_app.load_commands()
+        if mavlink is not None:
+            commands["mavlink"] = mavlink       # the real file has empty commands
+        with patch("gtk_app.load_commands", return_value=commands):
+            app = OmniQuadApp(demo=True, local_bridge=self.bridge)
         self.addCleanup(GtkDemoTests.close_app, app)
         return app
 
@@ -469,3 +475,96 @@ class GtkTabsAndWhitelistTests(unittest.TestCase):
             app.refresh_topics_button.clicked()
             self.wait_for(lambda: app.whitelist_request is None)
         self.assertIn("/livox/lidar", self.labels(app))
+
+    # ---- MAVLink tab ----
+    MAVLINK = {"read_command": "cat /tmp/mavlink_out",
+               "set_command": "echo {ip} > /tmp/mavlink_out", "port": 14550}
+
+    def test_mavlink_not_configured(self):
+        app = self.make_app()           # commands.json: empty "mavlink" section
+        self.assertTrue(app.mavlink_unconfigured_label.get_visible())
+        app.set_drone_buttons_enabled(True)
+        self.assertFalse(app.mavlink_card.get_sensitive())
+        self.assertTrue(app.controls.get_sensitive())      # does not block the group
+
+    def test_mavlink_controls_follow_the_connection(self):
+        app = self.make_app(mavlink=self.MAVLINK)
+        self.assertFalse(app.mavlink_unconfigured_label.get_visible())
+        app.set_drone_buttons_enabled(False)
+        self.assertFalse(app.mavlink_card.get_sensitive())
+        self.assertFalse(app.controls.get_sensitive())
+        self.wait_for(lambda: app.container_running is True and app.controls.get_sensitive())
+        self.assertTrue(app.mavlink_card.get_sensitive())
+        app.on_ssh_child_exited(app.terminal, 0)
+        self.assertFalse(app.mavlink_card.get_sensitive())
+
+    def test_mavlink_demo_refresh_shows_the_example_ip(self):
+        app = self.make_app(mavlink=self.MAVLINK)
+        self.assertEqual(app.mavlink_current_label.get_text(), "Current output IP: unknown")
+        app.mavlink_refresh_button.clicked()
+        self.wait_for(lambda: app.mavlink_request is None)
+        self.assertEqual(app.mavlink_current_label.get_text(), "Current output IP: 192.168.1.20")
+
+    def test_mavlink_failed_read_says_unknown(self):
+        app = self.make_app(mavlink=self.MAVLINK)
+        with patch.object(app, "run_ssh_background",
+                          side_effect=lambda cmd, done, **kw: done(False, 1, "")):
+            app.mavlink_refresh_button.clicked()
+        self.assertEqual(app.mavlink_current_label.get_text(), "Current output IP: unknown")
+        self.assertIn("Could not read the MAVLink output IP", self.log(app))
+
+    def test_mavlink_invalid_ip_shows_an_inline_error_and_runs_nothing(self):
+        app = self.make_app(mavlink=self.MAVLINK)
+        with patch.object(app, "run_ssh_background") as remote:
+            app.mavlink_entry.set_text("999.1.1.1")
+            app.mavlink_apply_button.clicked()
+            remote.assert_not_called()
+        self.assertTrue(app.mavlink_error_label.get_visible())
+        self.assertIn("not a valid IPv4 address", app.mavlink_error_label.get_text())
+        self.assertFalse(app.mavlink_confirm_box.get_visible())
+        app.mavlink_entry.set_text("192.168.1.5")           # typing clears the error
+        self.assertFalse(app.mavlink_error_label.get_visible())
+
+    def test_mavlink_confirm_runs_the_set_command_then_refreshes(self):
+        app = self.make_app(mavlink=self.MAVLINK)
+        calls = []
+        with patch.object(app, "run_ssh_background",
+                          side_effect=lambda cmd, done, **kw: (calls.append(cmd), done(True, 0, "udp out 10.0.0.7:14550"))):
+            app.mavlink_entry.set_text(" 10.0.0.7 ")
+            app.mavlink_apply_button.clicked()
+            # Nothing runs before the confirmation.
+            self.assertEqual(calls, [])
+            self.assertTrue(app.mavlink_confirm_box.get_visible())
+            self.assertFalse(app.mavlink_apply_button.get_visible())
+            self.assertIn("Do not change this during a flight", app.mavlink_confirm_text.get_text())
+            app.on_mavlink_confirm(None)
+        self.assertEqual(calls, ["echo 10.0.0.7 > /tmp/mavlink_out", "cat /tmp/mavlink_out"])
+        self.assertIn("MAVLink output IP set to 10.0.0.7.", self.log(app))
+        self.assertEqual(app.mavlink_current_label.get_text(), "Current output IP: 10.0.0.7")
+        self.assertTrue(app.mavlink_apply_button.get_visible())
+        self.assertFalse(app.mavlink_confirm_box.get_visible())
+
+    def test_mavlink_cancel_runs_nothing(self):
+        app = self.make_app(mavlink=self.MAVLINK)
+        with patch.object(app, "run_ssh_background") as remote:
+            app.mavlink_entry.set_text("10.0.0.7")
+            app.mavlink_apply_button.clicked()
+            app.on_mavlink_cancel(None)
+            remote.assert_not_called()
+        self.assertTrue(app.mavlink_apply_button.get_visible())
+
+    def test_mavlink_demo_apply_changes_the_pretend_ip(self):
+        app = self.make_app(mavlink=self.MAVLINK)
+        app.mavlink_entry.set_text("10.0.0.7")
+        app.mavlink_apply_button.clicked()
+        app.on_mavlink_confirm(None)
+        self.wait_for(lambda: app.mavlink_current_label.get_text().endswith("10.0.0.7"))
+
+    def test_mavlink_use_this_pcs_ip_only_fills_the_entry(self):
+        app = self.make_app(mavlink=self.MAVLINK)
+        with patch("gtk_app.local_ip_towards", return_value="192.168.1.40"), \
+                patch.object(app, "run_ssh_background") as remote:
+            app.mavlink_pc_button.clicked()
+            self.wait_for(lambda: app.mavlink_entry.get_text() == "192.168.1.40")
+            remote.assert_not_called()
+        self.assertFalse(app.mavlink_confirm_box.get_visible())

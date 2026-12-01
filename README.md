@@ -188,7 +188,7 @@ simply type their command into that terminal, exactly as if you had typed it.
 
 ## Host controls on Ubuntu
 
-The **Drone host** card (top right) holds the bridge status and the
+The **Drone host** card (top of the **Drone** tab) holds the bridge status and the
 Start/Stop button, Shutdown sits at the bottom of the shell column (all
 built from `commands.json`), and the **left half** of the window is split 50/50 (drag the divider to
 change it): the terminal on top, and below it the small
@@ -261,7 +261,7 @@ drone to shut down from the app.
 
 ## Local Foxglove bridge
 
-The **Foxglove bridge** card (top row, next to *Drone host*) controls a
+The **Foxglove bridge** card (on the **Foxglove** tab) controls a
 program that runs on **this computer**, not on the drone:
 `ros2 launch foxglove_bridge foxglove_bridge_launch.xml` (defined in the
 `local_bridge` section of `commands.json`).
@@ -306,9 +306,70 @@ program that runs on **this computer**, not on the drone:
   (`0.0.0.0:8765`), so other computers on the same network can connect to
   it too.
 
+### Foxglove tab: topic whitelist
+
+Next to the bridge card, the **Topic whitelist** card chooses which ROS
+topics the bridge may send to Foxglove.
+
+- **Refresh topics** runs `ros2 topic list` on this PC (with the same ROS
+  setup as the bridge, 20 second limit) and fills the list. The time is
+  shown as *Last fetched*. If nothing is found (drone off, other network
+  or another `ROS_DOMAIN_ID`), the log says so and the old list stays.
+- Tick the topics you want; the filter box narrows the list, **Select all**
+  ticks only the topics the filter shows, **Clear** unticks everything.
+  Topics you saved earlier that were not seen in the last fetch stay in the
+  list, marked *(not seen in last fetch)*.
+- **Nothing checked = all topics** (no filtering at all).
+- **Apply & restart bridge** (only active when your ticks differ from what
+  the bridge uses) saves the list, restarts the bridge with it and Foxglove
+  reconnects. Ticking boxes alone changes and saves nothing.
+- The list is saved in `$XDG_STATE_HOME/OmniQuadGUI/` (default base
+  `~/.local/state`) and is used again at the next start, so an autostarted
+  bridge is already filtered.
+- Good to know: this limits which topics **Foxglove can open**. It does not
+  reduce the ROS 2 (DDS) discovery traffic on the network.
+
+## MAVLink tab
+
+The drone sends MAVLink (for QGroundControl) to **one IP address**. After
+moving to another network, set it to this computer's IP. The
+**MAVLink output** card on the **MAVLink** tab does this over SSH:
+
+- **Current output IP** (and its refresh button) reads the address from the
+  drone; if that fails it shows *unknown* and the log explains.
+- Type the new IP, or press **Use this PC's IP**, which only fills the box
+  with this PC's address on the route to the drone (nothing is sent).
+- **Apply** checks the address (a mistake is shown under the box, nothing
+  runs), then asks to confirm, the same two-step way as Shutdown, with the
+  warning *do not change this during a flight*: the ground station loses
+  the drone until it reconnects. After **Confirm change** the command runs
+  on the drone, the result is logged and the current IP is read again.
+- The card needs the drone connection (greyed out without it). In demo mode
+  it works with simulated answers.
+
+It is configured in the `mavlink` section of `commands.json`:
+
+```json
+"mavlink": {
+    "read_command": "<shell command that prints the current output IP>",
+    "set_command": "<shell command containing {ip}>",
+    "port": 14550
+}
+```
+
+- `read_command` — run on the drone; the first IPv4 address in its output is
+  shown as the current IP.
+- `set_command` — run on the drone; every `{ip}` is replaced by the checked,
+  shell-quoted address.
+- `port` — the MAVLink port (default 14550).
+
+While both commands are empty (the default) the card shows *MAVLink commands
+are not configured yet* and stays greyed out.
+
 ## Container shell and ROS controls on Ubuntu
 
-The right side of the window is made of rounded cards:
+The right side of the window has three **tabs** at the top: **Drone**,
+**Foxglove** and **MAVLink**. The **Drone** tab is made of rounded cards:
 
 - **Drone host** at the top left: the bridge status label (with its
   refresh button) and the Start/Stop button. The rest of the top row is

@@ -11,6 +11,12 @@
         "stop_label": "Stop Foxglove bridge"
     },
 
+    "mavlink": {
+        "read_command": "",
+        "set_command": "",
+        "port": 14550
+    },
+
     "host_buttons": [
         {
             "label": "Check running containers",
