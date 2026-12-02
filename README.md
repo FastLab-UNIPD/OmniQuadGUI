@@ -326,6 +326,17 @@ topics the bridge may send to Foxglove.
 - The list is saved in `$XDG_STATE_HOME/OmniQuadGUI/` (default base
   `~/.local/state`) and is used again at the next start, so an autostarted
   bridge is already filtered.
+- **Best effort** (second tick box per topic): the bridge then receives
+  that topic without resending lost messages (late or lost messages are
+  skipped). Use it for big topics such as point clouds over Wi-Fi, where
+  the normal (reliable) way never delivers a complete message. It is
+  independent of the whitelist tick. It is saved with the list and applied
+  by **Apply & restart bridge**. Behind the scenes the app then starts
+  `launch/foxglove_bridge_best_effort.launch.xml` instead of the normal
+  launch file (with the settings in `foxglove_qos.yaml` next to the saved
+  list). This only works while the `command` in `commands.json` is the
+  standard `ros2 launch foxglove_bridge foxglove_bridge_launch.xml`; with a
+  custom command the log says best effort is ignored.
 - Good to know: this limits which topics **Foxglove can open**. It does not
   reduce the ROS 2 (DDS) discovery traffic on the network.
 

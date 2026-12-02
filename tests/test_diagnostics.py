@@ -142,13 +142,14 @@ class DiagnosticTests(unittest.TestCase):
     def test_foxglove_state_is_saved_and_loaded(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "new" / "foxglove.json"      # folder is created
-            save_foxglove_state(["/a", "/b", "/a", "", "bad"], "2026-12-01 10:00", ["/b"], path)
+            save_foxglove_state(["/a", "/b", "/a", "", "bad"], "2026-12-01 10:00", ["/b"], ["/a", "/a", "x"],
+                                 path=path)
             self.assertEqual(load_foxglove_state(path),
                              {"known_topics": ["/a", "/b"], "fetched": "2026-12-01 10:00",
-                              "whitelist": ["/b"]})
+                              "whitelist": ["/b"], "best_effort": ["/a"]})
 
     def test_foxglove_state_survives_missing_and_damaged_files(self):
-        empty = {"known_topics": [], "fetched": "", "whitelist": []}
+        empty = {"known_topics": [], "fetched": "", "whitelist": [], "best_effort": []}
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "foxglove.json"
             self.assertEqual(load_foxglove_state(path), empty)          # missing
@@ -158,7 +159,8 @@ class DiagnosticTests(unittest.TestCase):
             path.write_text('{"known_topics": ["/a", 3, "", "x", "/a", "/b"], "fetched": "t"}',
                             encoding="utf-8")
             self.assertEqual(load_foxglove_state(path),
-                             {"known_topics": ["/a", "/b"], "fetched": "t", "whitelist": []})
+                             {"known_topics": ["/a", "/b"], "fetched": "t", "whitelist": [],
+                              "best_effort": []})       # old file without the key
 
 
 if __name__ == "__main__":

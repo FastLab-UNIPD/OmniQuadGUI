@@ -77,11 +77,14 @@ def create_local_bridge(commands, config):
     local = commands.get("local_bridge")
     if not local:
         return None
-    # The saved topic whitelist is passed in, so a bridge started at
-    # program start is already filtered (empty list = all topics).
+    # The saved topic whitelist and best-effort list are passed in, so a
+    # bridge started at program start already uses them (empty whitelist
+    # = all topics).
+    state = load_foxglove_state()
     return LocalBridge(local["name"], local["command"], config.get("ros_setup", ""),
                        local.get("address", ""), config.get("ros_workspaces", []),
-                       topic_whitelist=load_foxglove_state()["whitelist"])
+                       topic_whitelist=state["whitelist"],
+                       best_effort_topics=state["best_effort"])
 
 
 class WidgetGroup:
@@ -1643,13 +1646,16 @@ class OmniQuadApp:
             Only checked topics are sent to Foxglove. ...
             Last fetched: 01 Dec 2026 10:15
             [ filter ]
-            [x] /Odometry
-            [ ] /tf
+            [x] /Odometry                 [ ] Best effort
+            [ ] /tf                       [x] Best effort
             [ Refresh topics ]
             [ Select all ] [ Clear ]
             [ Apply & restart bridge ]
 
-        * "Applied" = what the running bridge uses (bridge.topic_whitelist).
+        * "Applied" = what the running bridge uses (bridge.topic_whitelist
+          and bridge.best_effort_topics).
+        * "Best effort" is a second, independent tick per topic: the bridge
+          then receives that topic without resending lost messages.
         * The check boxes are the user's wish; nothing happens until
           "Apply & restart bridge" is clicked.
         * Only Refresh and Apply write the saved file, never a single click.
@@ -1659,7 +1665,8 @@ class OmniQuadApp:
         self.known_topics = list(state["known_topics"])
         self.fetched_text = state["fetched"]
         self.whitelist_request = None     # the running refresh (stale-result check)
-        self.topic_checks = {}            # topic name -> its check box
+        self.topic_checks = {}            # topic name -> its whitelist check box
+        self.best_checks = {}             # topic name -> its "Best effort" check box
         self.row_topics = {}              # list row -> topic name
 
         self.whitelist_spinner = RotorSpinner()
@@ -1673,6 +1680,14 @@ class OmniQuadApp:
         explanation.set_max_width_chars(44)
         explanation.get_style_context().add_class("oq-dim")
         body.pack_start(explanation, False, False, 0)
+        best_explanation = Gtk.Label(
+            label="Best effort: late or lost messages are skipped instead of resent. "
+                  "Use it for big topics such as point clouds over Wi-Fi.")
+        best_explanation.set_xalign(0.0)
+        best_explanation.set_line_wrap(True)
+        best_explanation.set_max_width_chars(44)
+        best_explanation.get_style_context().add_class("oq-dim")
+        body.pack_start(best_explanation, False, False, 0)
         self.fetched_label = Gtk.Label()
         self.fetched_label.set_xalign(0.0)
         self.fetched_label.get_style_context().add_class("oq-dim")
@@ -1713,27 +1728,34 @@ class OmniQuadApp:
         body.pack_start(self.apply_whitelist_button, False, False, 0)
 
         self.show_fetched_text()
-        self.fill_whitelist(self.local_bridge.topic_whitelist)
+        self.fill_whitelist(self.local_bridge.topic_whitelist,
+                            self.local_bridge.best_effort_topics)
         return card
 
     def show_fetched_text(self):
         """Update the "Last fetched: ..." line."""
         self.fetched_label.set_text("Last fetched: " + (self.fetched_text or "never"))
 
-    def fill_whitelist(self, checked):
-        """Rebuild the list: one check box per topic; `checked` start ticked.
+    def fill_whitelist(self, checked, best_effort=()):
+        """Rebuild the list: two check boxes per topic.
+
+        `checked` start ticked in the whitelist box, `best_effort` start
+        ticked in the "Best effort" box (the two are independent).
 
         The rows are the known topics, plus ticked topics and topics from
         the SAVED whitelist that the last fetch did not see (marked, so
         they are not lost).
         """
         checked = set(checked)
+        best_effort = set(best_effort)
         for child in self.whitelist_listbox.get_children():
             self.whitelist_listbox.remove(child)
         self.topic_checks = {}
+        self.best_checks = {}
         self.row_topics = {}
         topics = list(self.known_topics)
-        for topic in list(self.local_bridge.topic_whitelist) + sorted(checked):
+        for topic in (list(self.local_bridge.topic_whitelist) + sorted(checked)
+                      + list(self.local_bridge.best_effort_topics) + sorted(best_effort)):
             if topic not in topics:
                 topics.append(topic)
         for topic in topics:
@@ -1743,17 +1765,32 @@ class OmniQuadApp:
             check = Gtk.CheckButton(label=text)
             check.set_active(topic in checked)      # before connecting "toggled"
             check.connect("toggled", self.on_whitelist_toggled)
+            check.set_hexpand(True)                 # the topic name takes the free space
+            best = Gtk.CheckButton(label="Best effort")
+            best.set_active(topic in best_effort)
+            best.set_tooltip_text("Receive this topic best effort: late or lost "
+                                  "messages are skipped instead of resent.")
+            best.connect("toggled", self.on_whitelist_toggled)
+            # One grid row per topic: [x] topic name ........ [ ] Best effort
+            grid = Gtk.Grid(column_spacing=12)
+            grid.attach(check, 0, 0, 1, 1)
+            grid.attach(best, 1, 0, 1, 1)
             row = Gtk.ListBoxRow()
-            row.add(check)
+            row.add(grid)
             self.whitelist_listbox.add(row)
             row.show_all()
             self.topic_checks[topic] = check
+            self.best_checks[topic] = best
             self.row_topics[row] = topic
         self.update_apply_button()
 
     def checked_topics(self):
         """The topics that are ticked right now (in list order)."""
         return [topic for topic, check in self.topic_checks.items() if check.get_active()]
+
+    def best_effort_topics_ticked(self):
+        """The topics whose "Best effort" box is ticked right now."""
+        return [topic for topic, check in self.best_checks.items() if check.get_active()]
 
     def whitelist_matches_filter(self, row):
         """Same matching as the ROS topics card: part of the name, any case."""
@@ -1762,7 +1799,9 @@ class OmniQuadApp:
 
     def update_apply_button(self):
         """Apply is only useful when the ticks differ from what is applied."""
-        changed = set(self.checked_topics()) != set(self.local_bridge.topic_whitelist)
+        changed = (set(self.checked_topics()) != set(self.local_bridge.topic_whitelist)
+                   or set(self.best_effort_topics_ticked())
+                   != set(self.local_bridge.best_effort_topics))
         self.apply_whitelist_button.set_sensitive(changed)
 
     def on_whitelist_toggled(self, check):
@@ -1779,25 +1818,29 @@ class OmniQuadApp:
         for check in self.topic_checks.values():
             check.set_active(False)
 
-    def save_whitelist_state(self, whitelist):
-        """Write the topics + whitelist to the state file (log if it fails)."""
+    def save_whitelist_state(self, whitelist, best_effort):
+        """Write the topics + both lists to the state file (log if it fails)."""
         try:
-            save_foxglove_state(self.known_topics, self.fetched_text, whitelist)
+            save_foxglove_state(self.known_topics, self.fetched_text, whitelist, best_effort)
         except OSError as error:
             self.append_log("Could not save the topic whitelist: " + str(error))
 
     def on_apply_whitelist(self, button):
         """Use the ticked topics: save them, restart the Foxglove bridge."""
         checked = self.checked_topics()
-        self.save_whitelist_state(checked)
+        best_effort = self.best_effort_topics_ticked()
+        self.save_whitelist_state(checked, best_effort)
         self.local_bridge.set_topic_whitelist(checked)
-        self.fill_whitelist(checked)        # drops unticked "not seen" topics
+        self.local_bridge.set_best_effort_topics(best_effort)
+        self.fill_whitelist(checked, best_effort)   # drops unticked "not seen" topics
         if checked:
             count = len(checked)
             self.append_log("Foxglove bridge restarting with " + str(count)
                             + (" whitelisted topic" if count == 1 else " whitelisted topics"))
         else:
             self.append_log("Foxglove bridge restarting with all topics")
+        if best_effort:
+            self.append_log("Best effort topics: " + ", ".join(best_effort))
         self.local_bridge.restart()
 
     # ---- fetching the topic list from ROS on this computer ----
@@ -1851,11 +1894,13 @@ class OmniQuadApp:
             return False            # keep the old list
         # Keep what the user has ticked but not applied yet.
         ticked = self.checked_topics()
+        best_ticked = self.best_effort_topics_ticked()
         self.known_topics = topics
         self.fetched_text = time.strftime("%d %b %Y %H:%M")
-        self.save_whitelist_state(list(self.local_bridge.topic_whitelist))
+        self.save_whitelist_state(list(self.local_bridge.topic_whitelist),
+                                  list(self.local_bridge.best_effort_topics))
         self.show_fetched_text()
-        self.fill_whitelist(ticked)
+        self.fill_whitelist(ticked, best_ticked)
         self.append_log("Found " + str(len(topics)) + " topic(s) for the Foxglove whitelist.")
         return False
 

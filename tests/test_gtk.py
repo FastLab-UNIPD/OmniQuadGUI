@@ -308,8 +308,9 @@ class GtkDemoTests(unittest.TestCase):
 class FakeBridge:
     """Stands in for LocalBridge: same API, never starts a program."""
 
-    def __init__(self, whitelist=()):
+    def __init__(self, whitelist=(), best_effort=()):
         self.name = "fake_bridge"
+        self.best_effort_topics = list(best_effort)
         self.ros_setup = ""
         self.workspace_setups = []
         self.topic_whitelist = list(whitelist)
@@ -331,6 +332,9 @@ class FakeBridge:
     def set_topic_whitelist(self, topics):
         self.topic_whitelist = list(topics)
 
+    def set_best_effort_topics(self, topics):
+        self.best_effort_topics = list(topics)
+
     def restart(self):
         self.restarts += 1
 
@@ -338,7 +342,7 @@ class FakeBridge:
 @unittest.skipUnless(sys.platform.startswith("linux") and os.getenv("DISPLAY"), "GTK display required")
 class GtkTabsAndWhitelistTests(unittest.TestCase):
     def make_app(self, whitelist=(), known=("/Odometry", "/tf"), fetched="01 Jan 2026 10:00",
-                 mavlink=None):
+                 mavlink=None, best_effort=()):
         """A demo window with a fake bridge and a temporary state folder."""
         import tempfile
         from diagnostics import save_foxglove_state
@@ -347,10 +351,10 @@ class GtkTabsAndWhitelistTests(unittest.TestCase):
         patcher = patch.dict(os.environ, {"XDG_STATE_HOME": folder.name})
         patcher.start()
         self.addCleanup(patcher.stop)
-        save_foxglove_state(list(known), fetched, list(whitelist))
+        save_foxglove_state(list(known), fetched, list(whitelist), list(best_effort))
         import gtk_app
         from gtk_app import OmniQuadApp
-        self.bridge = FakeBridge(whitelist)
+        self.bridge = FakeBridge(whitelist, best_effort)
         commands = gtk_app.load_commands()
         if mavlink is not None:
             commands["mavlink"] = mavlink       # the real file has empty commands
@@ -463,6 +467,31 @@ class GtkTabsAndWhitelistTests(unittest.TestCase):
         app.apply_whitelist_button.clicked()
         self.assertEqual(self.bridge.topic_whitelist, [])
         self.assertIn("Foxglove bridge restarting with all topics", self.log(app))
+
+    def test_best_effort_boxes_exist_restore_and_are_applied(self):
+        from diagnostics import load_foxglove_state
+        app = self.make_app(best_effort=["/tf"])
+        # One independent "Best effort" box per topic; the saved tick is restored.
+        self.assertEqual(list(app.best_checks), ["/Odometry", "/tf"])
+        self.assertEqual(app.best_effort_topics_ticked(), ["/tf"])
+        self.assertEqual(app.checked_topics(), [])
+        self.assertFalse(app.apply_whitelist_button.get_sensitive())
+        # Ticking one makes Apply usable (even though the whitelist is unchanged).
+        app.best_checks["/Odometry"].set_active(True)
+        self.assertTrue(app.apply_whitelist_button.get_sensitive())
+        self.assertEqual(load_foxglove_state()["best_effort"], ["/tf"])   # nothing saved yet
+        app.apply_whitelist_button.clicked()
+        self.assertEqual(self.bridge.best_effort_topics, ["/Odometry", "/tf"])
+        self.assertEqual(self.bridge.topic_whitelist, [])
+        self.assertEqual(self.bridge.restarts, 1)
+        self.assertEqual(load_foxglove_state()["best_effort"], ["/Odometry", "/tf"])
+        self.assertIn("Best effort topics: /Odometry, /tf", self.log(app))
+        self.assertFalse(app.apply_whitelist_button.get_sensitive())
+        # Unticking both and applying clears the list.
+        for check in app.best_checks.values():
+            check.set_active(False)
+        app.apply_whitelist_button.clicked()
+        self.assertEqual(self.bridge.best_effort_topics, [])
 
     def wait_for(self, predicate):
         from gtk_app import GLib

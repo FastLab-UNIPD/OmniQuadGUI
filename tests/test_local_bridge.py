@@ -13,8 +13,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from local_bridge import (LocalBridge, build_launch_argv, find_workspace_setups,  # noqa: E402
-                          is_same_program, port_listeners, port_of, whitelist_argument)
+from local_bridge import (WRAPPER_FILE, LocalBridge, best_effort_params_text,  # noqa: E402
+                          build_launch_argv, find_workspace_setups, is_same_program,
+                          port_listeners, port_of, whitelist_argument)
 from gi.repository import GLib  # noqa: E402
 
 
@@ -297,6 +298,65 @@ class LocalBridgeTests(unittest.TestCase):
                          "ros2 launch pkg f.xml " + whitelist_argument(["/a", "/b"]))
         bridge.set_topic_whitelist([])
         self.assertEqual(bridge.launch_command(), "ros2 launch pkg f.xml")   # no trailing space
+
+    def test_best_effort_params_text_is_escaped_yaml(self):
+        topics = ["/a.b", '/q"uote', "/back\\slash"]
+        text = best_effort_params_text(topics)
+        lines = text.splitlines()
+        self.assertEqual(lines[:2], ["/**:", "  ros__parameters:"])
+        prefix = "    best_effort_qos_topic_whitelist: "
+        self.assertTrue(lines[2].startswith(prefix))
+        regexes = json.loads(lines[2][len(prefix):])
+        self.assertEqual(regexes, ["^" + re.escape(t) + "$" for t in topics])
+        try:
+            import yaml
+        except ImportError:
+            return
+        data = yaml.safe_load(text)
+        self.assertEqual(data["/**"]["ros__parameters"]["best_effort_qos_topic_whitelist"],
+                         regexes)
+
+    def best_effort_bridge(self, command, folder):
+        bridge = LocalBridge("fxb", command, topic_whitelist=["/a"],
+                             best_effort_topics=["/cloud", "/cloud"])
+        self.assertEqual(bridge.best_effort_topics, ["/cloud"])
+        return bridge
+
+    def test_launch_command_without_best_effort_is_unchanged(self):
+        command = "ros2 launch foxglove_bridge foxglove_bridge_launch.xml"
+        bridge = LocalBridge("fxb", command)
+        self.assertEqual(bridge.launch_command(), command)
+        bridge.set_best_effort_topics([])
+        self.assertEqual(bridge.launch_command(), command)
+
+    def test_launch_command_with_best_effort_uses_the_wrapper(self):
+        command = "ros2  launch foxglove_bridge   foxglove_bridge_launch.xml"
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+            bridge = self.best_effort_bridge(command, folder)
+            yaml_path = os.path.join(folder, "OmniQuadGUI", "foxglove_qos.yaml")
+            self.assertEqual(
+                bridge.launch_command(),
+                "ros2 launch " + shlex.quote(WRAPPER_FILE) + " qos_params_file:="
+                + shlex.quote(yaml_path) + " " + whitelist_argument(["/a"]))
+            self.assertTrue(os.path.isfile(WRAPPER_FILE))
+            with open(yaml_path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), best_effort_params_text(["/cloud"]))
+            self.assertEqual(bridge.command, command)           # never changed
+            self.assertEqual(bridge.best_effort_note(), "")
+            # A bridge started this way is still recognised as ours.
+            argv = ["python3", "/opt/ros/jazzy/bin/ros2", "launch", WRAPPER_FILE,
+                    "qos_params_file:=" + yaml_path]
+            self.assertTrue(is_same_program(argv, command, "foxglove_bridge"))
+
+    def test_custom_command_keeps_the_normal_command_and_explains(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+            bridge = self.best_effort_bridge("ros2 launch pkg f.xml", folder)
+            self.assertEqual(bridge.launch_command(),
+                             "ros2 launch pkg f.xml " + whitelist_argument(["/a"]))
+            self.assertIn("standard command", bridge.best_effort_note())
+            self.assertFalse(os.path.exists(os.path.join(folder, "OmniQuadGUI")))
 
     def test_start_shows_and_runs_the_full_command(self):
         # `sh -c 'sleep 30' x` : the extra argument is simply ignored.

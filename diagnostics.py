@@ -136,7 +136,7 @@ def clean_topic_list(value):
 
 
 def load_foxglove_state(path=None):
-    """Read foxglove.json: known topics, when they were fetched, whitelist.
+    """Read foxglove.json: known topics, when they were fetched, whitelist, best-effort topics.
 
     A missing or damaged file (or wrong types inside) gives empty values.
     """
@@ -144,17 +144,20 @@ def load_foxglove_state(path=None):
     fetched = data.get("fetched")
     return {"known_topics": clean_topic_list(data.get("known_topics")),
             "fetched": fetched if isinstance(fetched, str) else "",
-            "whitelist": clean_topic_list(data.get("whitelist"))}
+            "whitelist": clean_topic_list(data.get("whitelist")),
+            # Old files have no "best_effort": that simply means none.
+            "best_effort": clean_topic_list(data.get("best_effort"))}
 
 
-def save_foxglove_state(known_topics, fetched, whitelist, path=None):
+def save_foxglove_state(known_topics, fetched, whitelist, best_effort=(), path=None):
     """Write foxglove.json (the folder is created if needed)."""
     path = Path(path or foxglove_file())
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic_text_file(path, "utf-8") as output:
         json.dump({"known_topics": clean_topic_list(list(known_topics)),
                    "fetched": fetched if isinstance(fetched, str) else "",
-                   "whitelist": clean_topic_list(list(whitelist))},
+                   "whitelist": clean_topic_list(list(whitelist)),
+                   "best_effort": clean_topic_list(list(best_effort))},
                   output, ensure_ascii=False)
 
 

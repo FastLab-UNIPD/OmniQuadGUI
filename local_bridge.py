@@ -52,6 +52,8 @@ import gi
 gi.require_version("GLib", "2.0")
 from gi.repository import GLib
 
+from diagnostics import atomic_text_file, foxglove_file
+
 
 # Harmless warnings an interactive bash prints when it has no terminal;
 # they would only confuse in the log, so they are dropped.
@@ -68,6 +70,15 @@ STOP_GRACE_SECONDS = 5
 LEFTOVER_STOP_STEPS = ((signal.SIGINT, 3), (signal.SIGTERM, 2), (signal.SIGKILL, 1))
 
 
+# The normal command, and the wrapper launch file that is used instead
+# when some topics must be received "best effort" (see launch_command).
+STANDARD_COMMAND = ["ros2", "launch", "foxglove_bridge", "foxglove_bridge_launch.xml"]
+WRAPPER_NAME = "foxglove_bridge_best_effort.launch.xml"
+WRAPPER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "launch", WRAPPER_NAME)
+QOS_FILE_NAME = "foxglove_qos.yaml"
+
+
 def is_same_program(argv, command, name):
     """Is the process with this argv a copy of our program?
 
@@ -81,6 +92,10 @@ def is_same_program(argv, command, name):
     if not argv:
         return False
     if name and os.path.basename(argv[0]) == name:
+        return True
+    # A bridge started through our best-effort wrapper launch file
+    # ("ros2 launch /.../foxglove_bridge_best_effort.launch.xml ...").
+    if any(os.path.basename(arg) == WRAPPER_NAME for arg in argv):
         return True
     words = shlex.split(command)
     if not words:
@@ -259,6 +274,39 @@ def whitelist_argument(topics):
     return "topic_whitelist:=" + shlex.quote(value)
 
 
+def best_effort_params_text(topics):
+    """The text of the ROS parameter file for the best-effort topics.
+
+    Example for ["/a"]:
+        /**:
+          ros__parameters:
+            best_effort_qos_topic_whitelist: ["^/a$"]
+    Every topic becomes an anchored, escaped regex (like whitelist_argument).
+    The list is written with json.dumps; JSON is valid YAML, so quotes
+    and backslashes are always safe.  Needs at least one topic (an empty
+    list in YAML has no type and the bridge would refuse it).
+    """
+    regexes = ["^" + re.escape(topic) + "$" for topic in clean_topics(topics)]
+    return ("/**:\n"
+            "  ros__parameters:\n"
+            "    best_effort_qos_topic_whitelist: "
+            + json.dumps(regexes, ensure_ascii=False) + "\n")
+
+
+def best_effort_command(command, wrapper_file, params_file):
+    """The wrapper command for the standard bridge command, else None.
+
+    Only the exact standard command
+        ros2 launch foxglove_bridge foxglove_bridge_launch.xml
+    can be swapped for the wrapper.  Any other (custom) command is not
+    guessed at: None is returned and the caller keeps its own command.
+    """
+    if command.split() != STANDARD_COMMAND:
+        return None
+    return ("ros2 launch " + shlex.quote(wrapper_file)
+            + " qos_params_file:=" + shlex.quote(params_file))
+
+
 def clean_topics(topics):
     """A plain list of non-empty topic texts, without duplicates, same order."""
     result = []
@@ -279,7 +327,8 @@ class LocalBridge:
     """
 
     def __init__(self, name, command, ros_setup="", address="",
-                 workspaces=(), base_dir=None, topic_whitelist=()):
+                 workspaces=(), base_dir=None, topic_whitelist=(),
+                 best_effort_topics=()):
         self.name = name
         self.command = command
         self.port = port_of(address)      # checked by check(); None = skip
@@ -295,6 +344,10 @@ class LocalBridge:
         # Topics the bridge may show (empty = all).  Added to the command
         # when it starts; self.command itself never changes.
         self.topic_whitelist = clean_topics(topic_whitelist)
+        # Topics received "best effort" (lost messages are skipped instead
+        # of resent).  Empty = the bridge is started as usual.
+        self.best_effort_topics = clean_topics(best_effort_topics)
+        self.write_error = ""             # set by launch_command() on failure
         # True while restart() waits for the old program to end.
         self.restart_pending = False
         self.recent_lines = collections.deque(maxlen=300)
@@ -309,9 +362,49 @@ class LocalBridge:
         """Remember the topics for the NEXT start (does not restart)."""
         self.topic_whitelist = clean_topics(topics)
 
+    def set_best_effort_topics(self, topics):
+        """Remember the best-effort topics for the NEXT start (no restart)."""
+        self.best_effort_topics = clean_topics(topics)
+
+    def best_effort_note(self):
+        """A plain-English note if best effort cannot be used, else "".
+
+        That is the case when best-effort topics are chosen but the
+        configured command is not the standard bridge command.
+        """
+        if self.best_effort_topics and self.command.split() != STANDARD_COMMAND:
+            return ("Best effort topics only work with the standard command '"
+                    + " ".join(STANDARD_COMMAND)
+                    + "'; your command is custom, so they are ignored.")
+        return ""
+
+    def qos_file(self):
+        """Where the best-effort parameter file is written (next to foxglove.json)."""
+        return str(foxglove_file().with_name(QOS_FILE_NAME))
+
     def launch_command(self):
-        """The command really started: self.command + the whitelist (if any)."""
-        return (self.command + " " + whitelist_argument(self.topic_whitelist)).strip()
+        """The command really started.
+
+        = self.command + the whitelist (if any).  With best-effort topics
+        and the standard command, the wrapper launch file is started
+        instead (it loads the parameter file written here).
+        """
+        command = self.command
+        self.write_error = ""
+        if self.best_effort_topics:
+            params_file = self.qos_file()
+            wrapper = best_effort_command(command, WRAPPER_FILE, params_file)
+            if wrapper is not None:
+                try:
+                    os.makedirs(os.path.dirname(params_file), exist_ok=True)
+                    with atomic_text_file(params_file, "utf-8") as output:
+                        output.write(best_effort_params_text(self.best_effort_topics))
+                    command = wrapper
+                except OSError as error:
+                    # Keep the normal command; start() shows this message.
+                    self.write_error = ("Could not write the best effort file, "
+                                        "starting without it: " + str(error))
+        return (command + " " + whitelist_argument(self.topic_whitelist)).strip()
 
     def restart(self):
         """Stop the program (if it runs) and start it again.
@@ -350,6 +443,9 @@ class LocalBridge:
         for workspace in self.missing_workspaces:
             self.emit("ROS workspace not found, skipped: " + workspace)
         command = self.launch_command()
+        for note in (self.best_effort_note(), self.write_error):
+            if note:
+                self.emit(note)
         self.emit("$ " + command)
         try:
             self.process = subprocess.Popen(

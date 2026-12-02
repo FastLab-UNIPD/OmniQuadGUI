@@ -1,0 +1,17 @@
+<launch>
+  <!--
+    Why this file exists:
+    The Foxglove bridge has a setting "best_effort_qos_topic_whitelist"
+    (topics that are received with BEST_EFFORT instead of RELIABLE).
+    Big topics such as point clouds never arrive completely over Wi-Fi
+    when RELIABLE, but the installed foxglove_bridge_launch.xml has no
+    launch argument for that setting.  So OmniQuadGUI starts THIS file
+    instead.  It loads the setting from a small YAML file (written by
+    OmniQuadGUI, given as qos_params_file:=...) and then includes the
+    normal launch file.  All other arguments (port, topic_whitelist, ...)
+    are passed on to it unchanged.
+  -->
+  <arg name="qos_params_file"/>
+  <set_parameters_from_file filename="$(var qos_params_file)"/>
+  <include file="$(find-pkg-share foxglove_bridge)/launch/foxglove_bridge_launch.xml"/>
+</launch>
