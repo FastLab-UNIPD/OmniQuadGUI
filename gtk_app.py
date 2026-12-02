@@ -1699,7 +1699,9 @@ class OmniQuadApp:
         body.pack_start(self.whitelist_filter, False, False, 0)
 
         scrolled = Gtk.ScrolledWindow()
-        scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        # No sideways scrolling: long topic names are shortened instead (see
+        # fill_whitelist), so the "Best effort" boxes always stay in view.
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scrolled.get_style_context().add_class("oq-well")
         scrolled.set_size_request(-1, 160)
         self.whitelist_listbox = Gtk.ListBox()
@@ -1766,7 +1768,12 @@ class OmniQuadApp:
             check.set_active(topic in checked)      # before connecting "toggled"
             check.connect("toggled", self.on_whitelist_toggled)
             check.set_hexpand(True)                 # the topic name takes the free space
-            best = Gtk.CheckButton(label="Best effort")
+            # A long name is shortened in the middle ("/drone02/fmu/…_request")
+            # so it never pushes the "Best effort" box out of view; the full
+            # name shows when the mouse rests on it.
+            check.get_child().set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            check.set_tooltip_text(text)
+            best =Gtk.CheckButton(label="Best effort")
             best.set_active(topic in best_effort)
             best.set_tooltip_text("Receive this topic best effort: late or lost "
                                   "messages are skipped instead of resent.")
