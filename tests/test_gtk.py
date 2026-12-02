@@ -554,7 +554,7 @@ class GtkTabsAndWhitelistTests(unittest.TestCase):
                "set_command": "echo {ip} > /tmp/mavlink_out", "port": 14550}
 
     def test_mavlink_not_configured(self):
-        app = self.make_app()           # commands.json: empty "mavlink" section
+        app = self.make_app(mavlink={"read_command": "", "set_command": "", "port": 14550})
         self.assertTrue(app.mavlink_unconfigured_label.get_visible())
         app.set_drone_buttons_enabled(True)
         self.assertFalse(app.mavlink_card.get_sensitive())
@@ -616,6 +616,70 @@ class GtkTabsAndWhitelistTests(unittest.TestCase):
         self.assertEqual(app.mavlink_current_label.get_text(), "Current output IP: 10.0.0.7")
         self.assertTrue(app.mavlink_apply_button.get_visible())
         self.assertFalse(app.mavlink_confirm_box.get_visible())
+
+    def real_mode(self, app):
+        """Pretend this is NOT the demo, so the real code path runs (ssh is faked)."""
+        app.demo_mode = False
+        app.password = "secret-pw"
+        app.config["dry_run"] = False
+
+    def confirm_ip(self, app, ip, fake):
+        """Type an IP, click Apply, then confirm, with run_ssh_background faked."""
+        with patch.object(app, "run_ssh_background", side_effect=fake):
+            app.mavlink_entry.set_text(ip)
+            app.mavlink_apply_button.clicked()
+            app.on_mavlink_confirm(None)
+
+    def test_mavlink_shipped_config_is_used_and_password_goes_on_stdin(self):
+        app = self.make_app()           # the real commands.json
+        self.assertFalse(app.mavlink_unconfigured_label.get_visible())
+        self.real_mode(app)
+        calls = []
+
+        def fake(cmd, done, timeout_seconds=120, input_text=None):
+            calls.append((cmd, input_text))
+            done(True, 0, "10.0.0.7\n")
+        self.confirm_ip(app, "10.0.0.7", fake)
+        set_cmd, set_input = calls[0]
+        self.assertTrue(set_cmd.startswith("sudo -S -p ''"))
+        self.assertIn("Address=10.0.0.7/", set_cmd)
+        self.assertEqual(set_input, "secret-pw\n")
+        self.assertNotIn("secret-pw", set_cmd)
+        self.assertNotIn("secret-pw", self.log(app))
+        # The read afterwards needs no password.
+        self.assertIsNone(calls[1][1])
+        self.assertNotIn("did not take effect", self.log(app))
+
+    def test_mavlink_dry_run_logs_and_runs_nothing(self):
+        app = self.make_app()
+        self.real_mode(app)
+        app.config["dry_run"] = True
+        with patch.object(app, "run_ssh_background") as remote:
+            app.mavlink_entry.set_text("10.0.0.7")
+            app.mavlink_apply_button.clicked()
+            app.on_mavlink_confirm(None)
+            remote.assert_not_called()
+        self.assertIn("DRY RUN: would now run", self.log(app))
+        self.assertIn("Address=10.0.0.7/", self.log(app))
+        self.assertNotIn("secret-pw", self.log(app))
+
+    def test_mavlink_warns_when_the_ip_did_not_change(self):
+        app = self.make_app()
+        self.real_mode(app)
+        answers = iter([(True, 0, ""), (True, 0, "192.168.1.20\n")])
+
+        def fake(cmd, done, **kw):
+            done(*next(answers))
+        self.confirm_ip(app, "10.0.0.7", fake)
+        self.assertIn("The drone still reports 192.168.1.20: the change did not take effect",
+                      self.log(app))
+
+    def test_mavlink_wrong_sudo_password_message(self):
+        app = self.make_app()
+        self.real_mode(app)
+        self.confirm_ip(app, "10.0.0.7", lambda cmd, done, **kw: done(
+            False, 1, "sudo: 1 incorrect password attempt\n"))
+        self.assertIn("The drone refused the password for sudo", self.log(app))
 
     def test_mavlink_cancel_runs_nothing(self):
         app = self.make_app(mavlink=self.MAVLINK)

@@ -12,8 +12,8 @@
     },
 
     "mavlink": {
-        "read_command": "",
-        "set_command": "",
+        "read_command": "sed -n '/^\\[UdpEndpoint wifi\\]/,/^\\[/s/^Address=//p' /etc/mavlink-router/main.conf",
+        "set_command": "sudo -S -p '' sh -c 'f=/etc/mavlink-router/main.conf; [ -e \"$f.omniquadgui.bak\" ] || cp -p \"$f\" \"$f.omniquadgui.bak\"; sed -i \"/^\\[UdpEndpoint wifi\\]/,/^\\[/s/^Address=.*/Address={ip}/\" \"$f\" && systemctl restart mavlink-router'",
         "port": 14550
     },
 

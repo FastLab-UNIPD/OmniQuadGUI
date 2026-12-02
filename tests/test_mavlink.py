@@ -108,3 +108,29 @@ class DemoTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShippedCommandsTests(unittest.TestCase):
+    """The commands.json that is shipped with the app."""
+
+    def settings(self):
+        import json
+        import os
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "commands.json")
+        with open(path, encoding="utf-8") as handle:
+            return mavlink_settings(json.load(handle))
+
+    def test_shipped_mavlink_section_is_configured(self):
+        settings = self.settings()
+        self.assertTrue(is_configured(settings))
+        self.assertIn("{ip}", settings["set_command"])
+        self.assertEqual(settings["port"], 14550)
+
+    def test_build_set_command_for_the_shipped_file(self):
+        command = build_set_command(self.settings(), " 10.0.0.7 ")
+        self.assertTrue(command.startswith("sudo -S -p '' sh -c "))
+        self.assertIn("/s/^Address=.*/Address=10.0.0.7/", command)
+        self.assertNotIn("{ip}", command)
+        self.assertIn("omniquadgui.bak", command)
+        self.assertIn("systemctl restart mavlink-router", command)

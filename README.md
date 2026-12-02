@@ -358,6 +358,30 @@ moving to another network, set it to this computer's IP. The
 - The card needs the drone connection (greyed out without it). In demo mode
   it works with simulated answers.
 
+### What it does on this drone
+
+The drone runs **mavlink-router**. Its file `/etc/mavlink-router/main.conf`
+has a `[UdpEndpoint wifi]` section whose `Address=` line is the ground-station
+IP.
+
+- **Current output IP** reads that `Address=` line.
+- **Confirm change** rewrites that line with `sudo`, using the **login
+  password** you typed at start-up. The password goes through ssh's
+  standard input (like Shutdown); it is never in the command, the log or a
+  file.
+- The **first** time only, the original file is copied to
+  `main.conf.omniquadgui.bak`. No further backups are made, so that file
+  always keeps the original settings.
+- Then `mavlink-router` is restarted: MAVLink drops for about a second. **Do
+  not use this in flight.**
+- Afterwards the IP is read again; if the drone still reports another
+  address the log says the change did not take effect.
+- With `"dry_run": true` in `config.json` the log only shows what would run
+  and nothing happens on the drone (demo mode is simulated as before).
+
+Alternative without changing anything: in QGroundControl connect by **TCP**
+to `<drone IP>:5760`.
+
 It is configured in the `mavlink` section of `commands.json`:
 
 ```json
@@ -371,11 +395,12 @@ It is configured in the `mavlink` section of `commands.json`:
 - `read_command` — run on the drone; the first IPv4 address in its output is
   shown as the current IP.
 - `set_command` — run on the drone; every `{ip}` is replaced by the checked,
-  shell-quoted address.
+  shell-quoted address. If it starts with `sudo -S`, the login password is
+  sent on standard input.
 - `port` — the MAVLink port (default 14550).
 
-While both commands are empty (the default) the card shows *MAVLink commands
-are not configured yet* and stays greyed out.
+If both commands are empty the card shows *MAVLink commands are not
+configured yet* and stays greyed out.
 
 ## Container shell and ROS controls on Ubuntu
 

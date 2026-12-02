@@ -109,4 +109,4 @@ def parse_current_ip(output):
 
 def demo_answers():
     """Example output of the read command, used by the offline demo."""
-    return "udp out 192.168.1.20:14550"
+    return "192.168.1.20\n"

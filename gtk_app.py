@@ -1413,8 +1413,12 @@ class OmniQuadApp:
         return card
 
     # ---- reading the current IP ----
-    def on_mavlink_refresh(self, button):
-        """Ask the drone for its current MAVLink output IP."""
+    def on_mavlink_refresh(self, button, expected_ip=None):
+        """Ask the drone for its current MAVLink output IP.
+
+        expected_ip is only given right after a change: if the drone then
+        reports a different address, a warning is logged.
+        """
         if self.mavlink_request is not None:
             return
         request = object()
@@ -1437,6 +1441,11 @@ class OmniQuadApp:
                                 "Check the read_command in commands.json.")
                 return
             self.mavlink_current_label.set_text("Current output IP: " + ip)
+            # Right after a change: did it really take effect?
+            if expected_ip and ip != expected_ip:
+                self.append_log("The drone still reports " + ip + ": the change "
+                                "did not take effect. Check the MAVLink router "
+                                "on the drone and try again.")
 
         self.run_ssh_background(self.mavlink_settings["read_command"], done,
                                 timeout_seconds=20)
@@ -1506,6 +1515,14 @@ class OmniQuadApp:
             self.mavlink_error_label.set_text(str(error))
             self.mavlink_error_label.show()
             return
+        # dry_run (config.json): only say what would happen, touch nothing.
+        # (Demo mode keeps its own simulation below.) The password is never
+        # part of this text.
+        if self.config["dry_run"] and not self.demo_mode:
+            self.append_log("DRY RUN: would now run on the drone: " + command
+                            + "\nNothing was changed. Set \"dry_run\": false "
+                            "in config.json to do it for real.")
+            return
         self.demo_mavlink_set_command = command     # lets the demo recognise it
         self.demo_mavlink_new_ip = ip
         self.mavlink_apply_button.set_sensitive(False)
@@ -1515,12 +1532,21 @@ class OmniQuadApp:
             self.mavlink_apply_button.set_sensitive(True)
             if success:
                 self.append_log("MAVLink output IP set to " + ip + ".")
-                self.on_mavlink_refresh(None)
+                self.on_mavlink_refresh(None, expected_ip=ip)
+            elif "sudo" in output and ("try again" in output or "incorrect password" in output):
+                self.append_log("The drone refused the password for sudo, so the "
+                                "MAVLink output IP was not changed.")
             else:
                 self.append_log("Could not change the MAVLink output IP "
                                 "(see the command output above).")
 
-        self.run_ssh_background(command, done, timeout_seconds=30)
+        # "sudo -S" reads the password from standard input, exactly like the
+        # Shutdown button: it is never put in the command text or the log.
+        password = None
+        if command.startswith("sudo -S"):
+            password = self.password + "\n"
+        self.run_ssh_background(command, done, timeout_seconds=30,
+                                input_text=password)
 
     # ------------------------------------------------------------------
     # Local Foxglove bridge (runs on THIS computer, not on the drone)
@@ -2150,7 +2176,8 @@ class OmniQuadApp:
     # ------------------------------------------------------------------
     # Background ssh command channel (reuses the logged-in connection)
     # ------------------------------------------------------------------
-    def run_ssh_background(self, ssh_command, on_done, timeout_seconds=120):
+    def run_ssh_background(self, ssh_command, on_done, timeout_seconds=120,
+                           input_text=None):
         """Run one NON-INTERACTIVE ssh command in a background thread.
 
         Command shape (reuses the master connection through the control
@@ -2163,7 +2190,9 @@ class OmniQuadApp:
           2. `on_done(success, returncode, output)` is called in the
              MAIN thread so it can safely update the GUI.
 
-        Never pass a password as part of `ssh_command`.
+        Never pass a password as part of `ssh_command`. If a command needs
+        one (sudo -S), pass it as `input_text`: it goes to ssh's standard
+        input and is never logged.
         """
         if self.session_ended:
             return
@@ -2187,6 +2216,7 @@ class OmniQuadApp:
             try:
                 result = subprocess.run(
                     argv,
+                    input=input_text,
                     capture_output=True,
                     text=True, errors="replace",
                     timeout=timeout_seconds,
@@ -2266,7 +2296,7 @@ class OmniQuadApp:
         mavlink = getattr(self, "mavlink_settings", {})
         if mavlink.get("read_command") and ssh_command == mavlink["read_command"]:
             if self.demo_mavlink_ip:
-                return True, 0, "udp out " + self.demo_mavlink_ip + ":" + str(mavlink["port"])
+                return True, 0, self.demo_mavlink_ip + "\n"
             return True, 0, demo_answers()
         if ssh_command and ssh_command == self.demo_mavlink_set_command:
             self.demo_mavlink_ip = self.demo_mavlink_new_ip
